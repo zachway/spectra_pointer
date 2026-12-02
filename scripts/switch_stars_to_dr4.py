@@ -19,8 +19,10 @@ Not switched:
 Runs in star_id batches, each its own transaction, so an interruption
 leaves a consistent table and a re-run just continues.
 
---new-stars (weekly): first copies DR4 rows for newly assigned stars from
-gaia_dr4_source_mirror into gaia_dr4_star_astrometry, then switches.
+--new-stars (weekly): copies DR4 rows for newly assigned stars from
+gaia_dr4_source_mirror into gaia_dr4_star_astrometry and switches just
+those stars. It does nothing until the full switch has been run once by
+hand, so the weekly cron never makes the initial bulk switch.
 --undo: puts the DR3 values back for every 'dr4' star.
 
 Usage:
@@ -126,19 +128,34 @@ def _batches(conn: psycopg.Connection, sql: str) -> int:
     return changed
 
 
-def copy_new_star_rows(conn: psycopg.Connection) -> tuple[int, int]:
-    """Copy mirror rows for newly assigned stars. Returns (looked up, found)."""
+SWITCH_IDS_SQL = SWITCH_SQL.replace("AND s.star_id BETWEEN %(lo)s AND %(hi)s", "AND s.gaia_dr4_source_id = ANY(%(ids)s)")
+
+
+def switch_new_stars(conn: psycopg.Connection) -> int:
+    """The weekly step: switch only stars newly given a DR4 id since the
+    last run -- the ones whose DR4 rows this call copies from the mirror.
+    Does nothing until the full switch (no flags) has been run once by
+    hand, so a cron run never makes the initial ~17.5M-star switch."""
+    if conn.execute("SELECT NOT EXISTS (SELECT 1 FROM stars WHERE astrometry_release = 'dr4')").fetchone()[0]:
+        logger.info("the full DR4 switch hasn't been run yet; --new-stars does nothing until it has")
+        return 0
     ids = [r[0] for r in conn.execute(NEW_STAR_IDS_SQL).fetchall()]
-    found = 0
+    found = []
     for source_id in ids:
-        found += conn.execute(COPY_ONE_SQL, (source_id,)).rowcount
-    logger.info("new stars: %d DR4 id(s) looked up in the mirror, %d found", len(ids), found)
-    return len(ids), found
+        if conn.execute(COPY_ONE_SQL, (source_id,)).rowcount:
+            found.append(source_id)
+    logger.info("new stars: %d DR4 id(s) looked up in the mirror, %d found", len(ids), len(found))
+    if not found:
+        return 0
+    with conn.transaction():
+        n = conn.execute(SWITCH_IDS_SQL, {"ids": found}).rowcount
+    logger.info("new stars: %d switched to DR4", n)
+    return n
 
 
 def switch(conn: psycopg.Connection, new_stars: bool = False, dry_run: bool = False) -> int:
     if new_stars:
-        copy_new_star_rows(conn)
+        return switch_new_stars(conn)
     eligible = conn.execute(COUNT_SQL).fetchone()[0]
     kept = conn.execute(KEPT_DR3_SQL).fetchone()[0]
     logger.info("%d star(s) to switch to DR4; %d kept on DR3 (DR4 has no proper motion, DR3 does)", eligible, kept)
