@@ -97,7 +97,8 @@ def test_unknown_source_id_still_reported_when_gaia_times_out(client, monkeypatc
         assert deadline_s == webapp_module.GAIA_POSITION_DEADLINE_S
         raise webapp_module.GaiaTimeout("slow")
     monkeypatch.setattr(webapp_module, "resolve_gaia_position", _timeout)
-    resp = client.get("/?q=123456789012345678")
+    # The DR3 position fallback is for DR3 ids (DR4 is the default release).
+    resp = client.get("/?q=123456789012345678&dr=dr3")
     assert resp.status_code == 200
     body = resp.get_data(as_text=True)
     assert "No tracked star with source_id 123456789012345678." in body
@@ -105,7 +106,8 @@ def test_unknown_source_id_still_reported_when_gaia_times_out(client, monkeypatc
 
 
 def test_search_star_with_no_holdings_shows_empty_results(client):
-    resp = client.get(f"/?q={WEBAPP_TEST_STAR_2}")
+    # dr=dr3: in the test snapshot star 2's DR3 id is also star 1's DR4 id.
+    resp = client.get(f"/?q={WEBAPP_TEST_STAR_2}&dr=dr3")
     assert resp.status_code == 200
     assert "No spectroscopy holdings found for this star yet." in resp.get_data(as_text=True)
 
@@ -113,7 +115,7 @@ def test_search_star_with_no_holdings_shows_empty_results(client):
 def test_star_page_shows_total_spectra_with_other_metadata(client):
     total = "<dt>Total spectra</dt><dd>{}</dd>"
     assert total.format(3) in client.get(f"/?q={WEBAPP_TEST_STAR_1}").get_data(as_text=True)
-    assert total.format(0) in client.get(f"/?q={WEBAPP_TEST_STAR_2}").get_data(as_text=True)
+    assert total.format(0) in client.get(f"/?q={WEBAPP_TEST_STAR_2}&dr=dr3").get_data(as_text=True)
     # The star's own total, not the advanced-search-filtered count.
     filtered = client.get(f"/?q={WEBAPP_TEST_STAR_1}&adv_source={WEBAPP_TEST_ARCHIVE_CODE_B}").get_data(as_text=True)
     assert "Showing 1 of 3 observations" in filtered

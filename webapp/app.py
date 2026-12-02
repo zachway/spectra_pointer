@@ -369,15 +369,31 @@ def _requested_gaia_release() -> str:
     """'dr3' or 'dr4': which Gaia release a bare numeric source_id in this
     request refers to (the `dr` field on the search and batch forms). The
     same number can be a different source in each release, so this can't
-    be guessed from the id itself. DR3 unless DR4 was asked for and this
-    snapshot has DR4 ids."""
+    be guessed from the id itself. DR4 is the default once the snapshot has
+    DR4 ids (searches then fall back to DR3 for a number that isn't a
+    tracked DR4 id -- see search()/batch_search()); `dr=dr3` asks for DR3."""
+    if not DR4_SEARCH_AVAILABLE:
+        return "dr3"
     release = (request.values.get("dr") or "").strip().lower()
-    return "dr4" if release == "dr4" and DR4_SEARCH_AVAILABLE else "dr3"
+    return "dr3" if release == "dr3" else "dr4"
+
+
+def _search_q(row: dict) -> str:
+    """Query string for a link to a star's page, naming its release: the
+    DR4 id where the row has one, else the DR3 id, else (BSC5 stars) the HR
+    number, which only the DR3 path resolves. Links from precomputed export
+    tables that carry only the DR3 id therefore say dr=dr3."""
+    dr4 = row.get("gaia_dr4_source_id")
+    if dr4 is not None and DR4_SEARCH_AVAILABLE:
+        return f"q={dr4}&dr=dr4"
+    dr3 = row.get("gaia_source_id")
+    return f"q={dr3 if dr3 is not None else row.get('bsc_hr_number')}&dr=dr3"
 
 
 @app.context_processor
 def _gaia_release_context() -> dict:
-    return {"dr4_search_available": DR4_SEARCH_AVAILABLE, "gaia_release": _requested_gaia_release()}
+    return {"dr4_search_available": DR4_SEARCH_AVAILABLE, "gaia_release": _requested_gaia_release(),
+            "search_q": _search_q}
 
 
 # "Gaia DR3 123", "Gaia EDR3 123", "Gaia DR4 123" (SIMBAD's identifier
@@ -748,9 +764,11 @@ def _radial_search(ra_str: str, dec_str: str, radius_str: str, export_csv: bool,
     cur = get_cursor()
     cur.execute(
         """
-        SELECT star_id, gaia_source_id, bsc_hr_number, ra, dec, phot_g_mean_mag, name_aliases, input_name, sep_deg
+        SELECT star_id, gaia_source_id, gaia_dr4_source_id, bsc_hr_number, ra, dec, phot_g_mean_mag, name_aliases,
+               input_name, sep_deg
         FROM (
-            SELECT star_id, gaia_source_id, bsc_hr_number, ra, dec, phot_g_mean_mag, name_aliases, input_name,
+            SELECT star_id, gaia_source_id, gaia_dr4_source_id, bsc_hr_number, ra, dec, phot_g_mean_mag,
+                name_aliases, input_name,
                 degrees(acos(least(1.0, greatest(-1.0,
                     sin(radians(dec)) * sin(radians(?)) +
                     cos(radians(dec)) * cos(radians(?)) * cos(radians(ra - ?))
@@ -768,10 +786,9 @@ def _radial_search(ra_str: str, dec_str: str, radius_str: str, export_csv: bool,
     for r in rows:
         r["known_as"] = _known_as(r)
         r["sep_arcsec"] = r["sep_deg"] * 3600.0
-        # A BSC5 star with no credible Gaia counterpart has no gaia_source_id
-        # for the click-through ?q= link above to be -- fall back to its HR
-        # number, which this route's own lookup now understands too.
-        r["search_id"] = r["gaia_source_id"] if r["gaia_source_id"] is not None else r["bsc_hr_number"]
+        # Click-through link: DR4 id where there is one, else DR3 id, else
+        # (BSC5 star with no credible Gaia counterpart) the HR number.
+        r["search_q"] = _search_q(r)
 
     # Advanced-search filters narrow the radial result list to only stars
     # with a matching holding -- bounded to this page's <=200 candidates, see
@@ -783,7 +800,7 @@ def _radial_search(ra_str: str, dec_str: str, radius_str: str, export_csv: bool,
             r["adv_matches"] = matches[r["star_id"]]
 
     if export_csv:
-        fieldnames = ["gaia_source_id", "known_as", "ra", "dec", "sep_arcsec", "phot_g_mean_mag"]
+        fieldnames = ["gaia_source_id", "gaia_dr4_source_id", "known_as", "ra", "dec", "sep_arcsec", "phot_g_mean_mag"]
         if adv_filters:
             for r in rows:
                 r["matched_holdings"] = "; ".join(r["adv_matches"])
@@ -1112,14 +1129,14 @@ PAGE_TEMPLATE = """
 
   <div id="tab-star" class="search-tab-panel"{{ "" if active_search_tab == "star" else " hidden" }}>
   <form method="get" action="/" id="star-form">
-    <input type="text" name="q" class="search-input" placeholder="Gaia source_id or star name, e.g. Proxima Centauri" value="{{ query or '' }}" autofocus>
+    <input type="text" name="q" class="search-input" placeholder="Gaia DR4 source_id (or DR3, see below) or star name, e.g. Proxima Centauri" value="{{ query or '' }}" autofocus>
     <button type="submit" name="mode" value="name">Search</button>
     {% if dr4_search_available %}
-    <label class="unmatched-toggle">
+    <label class="unmatched-toggle" title="DR4 is the default. A number that isn't a tracked DR4 id is tried as a DR3 id (or HR number) next; choose DR3 to read it only as DR3.">
       source_ids are Gaia
       <select name="dr">
-        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
         <option value="dr4"{{ " selected" if gaia_release == "dr4" else "" }}>DR4</option>
+        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
       </select>
     </label>
     {% endif %}
@@ -1199,7 +1216,7 @@ PAGE_TEMPLATE = """
         <tr><th>Star</th><th>RA</th><th>Dec</th><th>Separation</th><th>G mag</th>{% if adv_active %}<th>Matched holdings</th>{% endif %}</tr>
         {% for r in radial_results %}
         <tr>
-          <td><a href="?q={{ r.search_id }}">{{ r.known_as }}</a></td>
+          <td><a href="?{{ r.search_q }}">{{ r.known_as }}</a></td>
           <td>{{ "%.5f"|format(r.ra) }}</td>
           <td>{{ "%.5f"|format(r.dec) }}</td>
           <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
@@ -1214,7 +1231,10 @@ PAGE_TEMPLATE = """
   {% endif %}
 
   {% if resolved_source_id %}
-    <p>"{{ query }}" resolved via SIMBAD to source_id {{ resolved_source_id }}.</p>
+    <p>"{{ query }}" resolved via SIMBAD to Gaia DR3 source_id {{ resolved_source_id }}.</p>
+  {% endif %}
+  {% if lookup_note %}
+    <p class="note">{{ lookup_note }}</p>
   {% endif %}
 
   {% if error %}
@@ -1228,7 +1248,6 @@ PAGE_TEMPLATE = """
   {% if star %}
     <dl>
       {% if star.gaia_source_id is not none %}
-      <dt>Gaia DR3 source_id</dt><dd>{{ star.gaia_source_id }}</dd>
       {% if dr4_search_available %}
       <dt>Gaia DR4 source_id</dt><dd>
         {%- if star.gaia_dr4_source_id -%}
@@ -1242,6 +1261,7 @@ PAGE_TEMPLATE = """
         {%- endif -%}
       </dd>
       {% endif %}
+      <dt>Gaia DR3 source_id</dt><dd>{{ star.gaia_source_id }}</dd>
       <dt>SIMBAD</dt><dd><a href="{{ simbad_web_url('sim-id', 'Ident=Gaia+DR3+' ~ star.gaia_source_id) }}" target="_blank" rel="noopener">open</a></dd>
       {% else %}
       <dt>Gaia source_id</dt><dd>— (no credible Gaia counterpart; tracked via Bright Star Catalogue HR {{ star.bsc_hr_number }})</dd>
@@ -1604,10 +1624,10 @@ PAGE_TEMPLATE = """
 
     {% if adv_active and holdings %}
       <p class="note">Showing {{ holdings_shown }} of {{ holdings_total }} observation{{ "s" if holdings_total != 1 else "" }}
-        matching the advanced search filters. <a href="?q={{ star_search_id }}">Clear filters</a></p>
+        matching the advanced search filters. <a href="?{{ search_q(star) }}">Clear filters</a></p>
     {% endif %}
     {% if holdings %}
-      <p><a href="?q={{ star_search_id }}{% if adv_active %}&amp;{{ adv_query }}{% endif %}&amp;format=csv">Download holdings as CSV</a></p>
+      <p><a href="?{{ search_q(star) }}{% if adv_active %}&amp;{{ adv_query }}{% endif %}&amp;format=csv">Download holdings as CSV</a></p>
       {% for g in holdings %}
       <details{% if holdings|length == 1 %} open{% endif %}>
         <summary class="summary-row">
@@ -1632,10 +1652,10 @@ PAGE_TEMPLATE = """
       {% endfor %}
     {% elif adv_active %}
       <p>No holdings match the advanced search filters ({{ holdings_total }} total for this star).
-        <a href="?q={{ star_search_id }}">Clear filters</a></p>
+        <a href="?{{ search_q(star) }}">Clear filters</a></p>
     {% elif resolve_only %}
       <p class="note">Coordinates only resolved above -- records were not searched.
-        <a href="?q={{ star_search_id }}">Show records too</a></p>
+        <a href="?{{ search_q(star) }}">Show records too</a></p>
     {% else %}
       <p>No spectroscopy holdings found for this star yet.</p>
     {% endif %}
@@ -1654,10 +1674,11 @@ PAGE_TEMPLATE = """
     {% if dr4_search_available %}
     <p><label>source_ids are Gaia
       <select name="dr">
-        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
         <option value="dr4"{{ " selected" if gaia_release == "dr4" else "" }}>DR4</option>
+        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
       </select></label>
-      <span class="note">(a header line naming DR4, e.g. <code>gaia_dr4_source_id</code>, picks DR4 by itself)</span></p>
+      <span class="note">(with DR4, numbers that aren't a tracked DR4 id are tried as DR3; a header line naming a
+        release, e.g. <code>gaia_dr3_source_id</code>, picks it by itself)</span></p>
     {% endif %}
     <div class="adv-slot" data-adv-slot="batch">{% if adv_slot == "batch" %}{{ advanced_panel() }}{% endif %}</div>
     <p>
@@ -1713,11 +1734,12 @@ PAGE_TEMPLATE = """
 
   {% if batch_results %}
     <table>
-      <tr><th>Query</th><th>source_id</th><th>Tracked</th><th>Known as</th><th>Holdings</th>{% if adv_active %}<th>Matched holdings</th>{% endif %}</tr>
+      <tr><th>Query</th>{% if dr4_search_available %}<th>Gaia DR4 source_id</th>{% endif %}<th>Gaia DR3 source_id</th><th>Tracked</th><th>Known as</th><th>Holdings</th>{% if adv_active %}<th>Matched holdings</th>{% endif %}</tr>
       {% for r in batch_results %}
       <tr>
         <td>{{ r.query }}</td>
-        <td>{% if r.source_id %}<a href="/?q={{ r.source_id }}">{{ r.source_id }}</a>{% else %}—{% endif %}</td>
+        {% if dr4_search_available %}<td>{% if r.gaia_dr4_source_id %}<a href="/?q={{ r.gaia_dr4_source_id }}&amp;dr=dr4">{{ r.gaia_dr4_source_id }}</a>{% else %}—{% endif %}</td>{% endif %}
+        <td>{% if r.source_id %}<a href="/?q={{ r.source_id }}&amp;dr=dr3">{{ r.source_id }}</a>{% else %}—{% endif %}</td>
         <td>{{ r.status }}</td>
         <td>{{ r.known_as or "—" }}</td>
         <td>{{ r.holdings_count if r.holdings_count is not none else "—" }}</td>
@@ -1876,7 +1898,7 @@ PAGE_TEMPLATE = """
         {% for s in r.sides %}<th>Obs. in {{ s.label }}</th>{% endfor %}</tr>
       {% for row in r.rows %}
       <tr>
-        <td><a href="/?q={{ row.search_id }}">{{ row.known_as }}</a></td>
+        <td><a href="/?{{ row.search_q }}">{{ row.known_as }}</a></td>
         <td>{{ row.gaia_source_id if row.gaia_source_id is not none else "—" }}</td>
         <td>{{ "%.5f"|format(row.ra) }}</td>
         <td>{{ "%.5f"|format(row.dec) }}</td>
@@ -2205,9 +2227,11 @@ def search():
     cur = get_cursor()
     resolved_source_id = None
     lookup_query, release = _split_gaia_designation(query, _requested_gaia_release())
+    explicit_designation = lookup_query != query  # "Gaia DR3 <id>" / "Gaia DR4 <id>"
+    lookup_note = None
     if release == "dr4" and not DR4_SEARCH_AVAILABLE:
         return _blank(query=query, error="Gaia DR4 source_id search isn't available yet.")
-    if lookup_query != query and release == "dr3":
+    if explicit_designation and release == "dr3":
         # An explicit "Gaia DR3 <id>" is a DR3 source_id only -- not also
         # an HR number, as a bare number can be.
         cur.execute("SELECT * FROM stars WHERE gaia_source_id = ?", [int(lookup_query)])
@@ -2216,8 +2240,19 @@ def search():
     else:
         star = _lookup_local_star(cur, lookup_query, release)
     if star is None and release == "dr4" and lookup_query.isdigit():
-        # Not a DR3 id, so no DR3 position lookup to offer (see _not_found_error).
-        return _blank(query=query, error=f"No tracked star with Gaia DR4 source_id {lookup_query}.")
+        # DR4 is the default, so a bare number that isn't a tracked DR4 id
+        # (an old DR3 link or bookmark, a DR3 id from a paper, an HR number)
+        # is tried as DR3 next -- unless the query named DR4 explicitly.
+        if not explicit_designation:
+            star = _lookup_local_star(cur, lookup_query, "dr3")
+        if star is None:
+            also = "" if explicit_designation else " (or Gaia DR3 source_id / HR number)"
+            return _blank(query=query, error=f"No tracked star with Gaia DR4 source_id {lookup_query}{also}.")
+        what = ("Gaia DR3 source_id" if star.get("gaia_source_id") == int(lookup_query)
+                else "Bright Star Catalogue HR number" if star.get("bsc_hr_number") == int(lookup_query)
+                else "catalogue number")
+        lookup_note = (f"No tracked star has Gaia DR4 source_id {lookup_query}; "
+                       f"showing the star with {what} {lookup_query} instead.")
     if star is None and lookup_query.isdigit():
         error, ra, dec = _not_found_error(lookup_query)
         return _blank(query=query, error=error, error_ra=ra, error_dec=dec)
@@ -2252,18 +2287,16 @@ def search():
 
     # gaia_source_id is purely a display value from here on -- it can
     # legitimately be NULL for a source_catalog='bsc5' star (same reasoning
-    # as leaderboard's, see 751327c). star_search_id is what round-trips back
-    # through this same route's own ?q= lookup (bsc_hr_number for a BSC5
-    # star, since it has no gaia_source_id for that to be).
+    # as leaderboard's, see 751327c). Links back to this star go through
+    # search_q(star) in the template (DR4 id, else DR3 id, else HR number).
     source_id = star["gaia_source_id"]
-    star_search_id = source_id if source_id is not None else star["bsc_hr_number"]
 
     if resolve_only:
         # Skips the holdings query and wavelength-coverage computation
         # entirely -- the point of this mode is a cheap coordinate/metadata
         # lookup, not a scan of spectroscopy_holdings.
         return render_template_string(
-            PAGE_TEMPLATE, query=query, star=star, holdings=[], star_search_id=star_search_id,
+            PAGE_TEMPLATE, query=query, star=star, holdings=[], lookup_note=lookup_note,
             wavelength_chart=None,
             error=None, resolved_source_id=resolved_source_id,
             max_name_lookups=MAX_NAME_LOOKUPS,
@@ -2302,12 +2335,13 @@ def search():
         known_as = ", ".join(star["name_aliases"]) if star["name_aliases"] else star["input_name"]
         for h in raw_holdings:
             h["query"] = query
-            h["source_id"] = source_id
+            h["source_id"] = source_id  # Gaia DR3 (the column predates DR4; kept for existing users)
+            h["gaia_dr4_source_id"] = star.get("gaia_dr4_source_id")
             h["status"] = "tracked"
             h["known_as"] = known_as
             h["archive"] = h["display_name"]
         return _csv_response(
-            ["query", "source_id", "status", "known_as",
+            ["query", "source_id", "gaia_dr4_source_id", "status", "known_as",
              "archive", "instrument", "obs_date", "program_id", "match_status", "match_method",
              "reduction_status", "direct_download", "archive_url"],
             raw_holdings,
@@ -2342,7 +2376,7 @@ def search():
     ]
 
     return render_template_string(
-        PAGE_TEMPLATE, query=query, star=star, holdings=holdings, star_search_id=star_search_id,
+        PAGE_TEMPLATE, query=query, star=star, holdings=holdings, lookup_note=lookup_note,
         wavelength_chart=wavelength_chart, spectrum_groups=spectrum_groups,
         error=None, resolved_source_id=resolved_source_id,
         max_name_lookups=MAX_NAME_LOOKUPS,
@@ -2370,7 +2404,7 @@ SPECTRUM_TEMPLATE = """
     <h1>The Spectra Pointer</h1>
     <img class="logo-placeholder" src="/static/logo.png" alt="The Spectra Pointer logo">
   </div>""" + NAV_HTML + """
-  <p><a href="/?q={{ star_search_id }}">&larr; back to {{ known_as }}</a></p>
+  <p><a href="/?{{ star_search_q }}">&larr; back to {{ known_as }}</a></p>
   <h2>{{ known_as }} — {{ archive_instrument_label(holding.display_name, holding.instrument, "") }}</h2>
   <p class="note">{{ holding.obs_date or "no observation date recorded" }} &middot; reduction: {{ holding.reduction_status }}
     &middot; <a href="{{ holding.archive_url }}" target="_blank" rel="noopener">archive file</a></p>
@@ -2515,15 +2549,13 @@ def spectrum(holding_id: int):
 
     cur = get_cursor()
     cur.execute(
-        "SELECT gaia_source_id, bsc_hr_number, name_aliases, input_name FROM stars WHERE star_id = ?",
+        "SELECT gaia_source_id, gaia_dr4_source_id, bsc_hr_number, name_aliases, input_name FROM stars WHERE star_id = ?",
         [holding["star_id"]],
     )
     star_rows = _rows_as_dicts(cur)
     star = star_rows[0] if star_rows else None
     known_as = _known_as(star) if star else "this star"
-    star_search_id = "" if star is None else (
-        star["gaia_source_id"] if star["gaia_source_id"] is not None else star["bsc_hr_number"]
-    )
+    star_search_q = "" if star is None else _search_q(star)
 
     resolved = _resolve_spectrum(holding)
     result = resolved.get("result")
@@ -2532,7 +2564,7 @@ def spectrum(holding_id: int):
     size_hint = resolved.get("size_hint")
 
     return render_template_string(
-        SPECTRUM_TEMPLATE, holding=holding, known_as=known_as, star_search_id=star_search_id,
+        SPECTRUM_TEMPLATE, holding=holding, known_as=known_as, star_search_q=star_search_q,
         result=result, error=error, needs_confirm=needs_confirm, size_hint=size_hint, active_tab=None,
     )
 
@@ -2704,7 +2736,7 @@ CMD_TEMPLATE = """
         hovermode: 'closest',
       }, { responsive: true });
       document.getElementById('cmd-plot').on('plotly_click', function(data) {
-        window.location.href = '/?q=' + sourceIds[data.points[0].pointIndex];
+        window.location.href = '/?q=' + sourceIds[data.points[0].pointIndex] + '&dr=dr3';
       });
     </script>
   {% elif source_ids %}
@@ -2813,7 +2845,7 @@ CMD_TEMPLATE = """
       document.getElementById('cmd-plot').on('plotly_click', function(data) {
         if (data.points[0].curveNumber !== 0) return;
         const idx = data.points[0].pointIndex;
-        window.location.href = '/?q=' + sourceIds[idx];
+        window.location.href = '/?q=' + sourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% elif view == "kiel" %}
@@ -3029,7 +3061,7 @@ SKY_TEMPLATE = """
       document.getElementById('sky-plot').on('plotly_click', function(data) {
         const idx = data.points[0].pointIndex;
         if (data.points[0].curveNumber !== 1) return;
-        window.location.href = '/?q=' + sourceIds[idx];
+        window.location.href = '/?q=' + sourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% else %}
@@ -3098,7 +3130,7 @@ LEADERBOARD_TEMPLATE = """
       }, { responsive: true });
       document.getElementById('cumulative-plot').on('plotly_click', function(data) {
         const idx = data.points[0].curveNumber;
-        window.location.href = '/?q=' + cumulativeSourceIds[idx];
+        window.location.href = '/?q=' + cumulativeSourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% else %}
@@ -3125,7 +3157,7 @@ LEADERBOARD_TEMPLATE = """
       }, { responsive: true });
       document.getElementById('period-plot').on('plotly_click', function(data) {
         const idx = data.points[0].curveNumber;
-        window.location.href = '/?q=' + periodSourceIds[idx];
+        window.location.href = '/?q=' + periodSourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% else %}
@@ -3154,7 +3186,7 @@ LEADERBOARD_TEMPLATE = """
       }, { responsive: true });
       document.getElementById('loglam-plot').on('plotly_click', function(data) {
         const idx = data.points[0].curveNumber;
-        window.location.href = '/?q=' + loglamSourceIds[idx];
+        window.location.href = '/?q=' + loglamSourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% else %}
@@ -3182,7 +3214,7 @@ LEADERBOARD_TEMPLATE = """
       }, { responsive: true });
       document.getElementById('instrument-count-plot').on('plotly_click', function(data) {
         const idx = data.points[0].curveNumber;
-        window.location.href = '/?q=' + instrumentCountSourceIds[idx];
+        window.location.href = '/?q=' + instrumentCountSourceIds[idx] + '&dr=dr3';
       });
     </script>
   {% else %}
@@ -3200,7 +3232,7 @@ LEADERBOARD_TEMPLATE = """
   <table>
     <tr><th>Star</th><th>Observations</th></tr>
     {% for r in most_observed %}
-    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}">{{ r.known_as }}</a></td><td>{{ r.n }}</td></tr>
+    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}&amp;dr=dr3">{{ r.known_as }}</a></td><td>{{ r.n }}</td></tr>
     {% endfor %}
   </table>
 
@@ -3209,7 +3241,7 @@ LEADERBOARD_TEMPLATE = """
     <table>
       <tr><th>Star</th><th>Observations</th></tr>
       {% for r in trending %}
-      <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}">{{ r.known_as }}</a></td><td>{{ r.n }}</td></tr>
+      <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}&amp;dr=dr3">{{ r.known_as }}</a></td><td>{{ r.n }}</td></tr>
       {% endfor %}
     </table>
   {% else %}
@@ -3238,7 +3270,7 @@ LEADERBOARD_TEMPLATE = """
   <table>
     <tr><th>Star</th><th>Distance (pc)</th></tr>
     {% for r in nearest %}
-    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}">{{ r.known_as }}</a></td><td>{{ "%.2f"|format(r.distance_pc) }}</td></tr>
+    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}&amp;dr=dr3">{{ r.known_as }}</a></td><td>{{ "%.2f"|format(r.distance_pc) }}</td></tr>
     {% endfor %}
   </table>
 
@@ -3247,7 +3279,7 @@ LEADERBOARD_TEMPLATE = """
   <table>
     <tr><th>Star</th><th>Proper motion (mas/yr)</th></tr>
     {% for r in fastest_movers %}
-    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}">{{ r.known_as }}</a></td><td>{{ "%.1f"|format(r.total_pm) }}</td></tr>
+    <tr><td><a href="/?q={{ r.gaia_source_id if r.gaia_source_id is not none else r.bsc_hr_number }}&amp;dr=dr3">{{ r.known_as }}</a></td><td>{{ "%.1f"|format(r.total_pm) }}</td></tr>
     {% endfor %}
   </table>
 
@@ -3947,8 +3979,8 @@ def overlap_search():
     if page_rows:
         star_ids = [r["star_id"] for r in page_rows]
         cur.execute(
-            "SELECT star_id, gaia_source_id, bsc_hr_number, input_name, name_aliases, ra, dec, phot_g_mean_mag "
-            f"FROM stars WHERE star_id IN ({', '.join('?' for _ in star_ids)})",
+            "SELECT star_id, gaia_source_id, gaia_dr4_source_id, bsc_hr_number, input_name, name_aliases, ra, dec, "
+            f"phot_g_mean_mag FROM stars WHERE star_id IN ({', '.join('?' for _ in star_ids)})",
             star_ids,
         )
         stars_by_id = {s["star_id"]: s for s in _rows_as_dicts(cur)}
@@ -3959,7 +3991,7 @@ def overlap_search():
             rows.append({
                 **s,
                 "known_as": _star_display_name(s),
-                "search_id": s["gaia_source_id"] if s["gaia_source_id"] is not None else s["bsc_hr_number"],
+                "search_q": _search_q(s),
                 "counts": [r[c] for c in n_cols],
                 "n_sides": r["n_sides"],
             })
@@ -5393,6 +5425,8 @@ def batch_search():
     release = _requested_gaia_release()
     if skipped_header and DR4_SEARCH_AVAILABLE and "dr4" in skipped_header.lower():
         release = "dr4"
+    elif skipped_header and "dr3" in skipped_header.lower():
+        release = "dr3"
     parsed = {e: _split_gaia_designation(e, release) for e in entries}
 
     id_entries = [e for e in entries if parsed[e][0].isdigit()]
@@ -5427,11 +5461,23 @@ def batch_search():
     dr4_entry_ids = sorted({int(parsed[e][0]) for e in id_entries if parsed[e][1] == "dr4"})
     dr3_by_dr4 = _dr4_to_dr3_ids(cur, dr4_entry_ids)
 
+    # DR4 is the default: a bare number that isn't a tracked DR4 id is tried
+    # as a DR3 id instead (old lists, DR3 ids from papers) -- not one that
+    # was written "Gaia DR4 <id>".
+    read_as_dr3: set[str] = set()
+
     def entry_source_id(entry: str) -> int | None:
         lookup, entry_release = parsed[entry]
         if not lookup.isdigit():
             return name_to_source_id.get(entry)
-        return int(lookup) if entry_release == "dr3" else dr3_by_dr4.get(int(lookup))
+        if entry_release == "dr3":
+            return int(lookup)
+        if int(lookup) in dr3_by_dr4:
+            return dr3_by_dr4[int(lookup)]
+        if lookup == entry:  # bare number, not an explicit "Gaia DR4 <id>"
+            read_as_dr3.add(entry)
+            return int(lookup)
+        return None
 
     all_source_ids = sorted({sid for e in entries if (sid := entry_source_id(e)) is not None})
 
@@ -5452,7 +5498,8 @@ def batch_search():
         # IN-list equivalent against the real stars.parquet).
         id_placeholders = ", ".join("?" for _ in all_source_ids)
         cur.execute(
-            f"SELECT gaia_source_id, name_aliases, input_name FROM stars WHERE gaia_source_id IN ({id_placeholders})",
+            f"SELECT gaia_source_id, gaia_dr4_source_id, name_aliases, input_name FROM stars "
+            f"WHERE gaia_source_id IN ({id_placeholders})",
             all_source_ids,
         )
         tracked = {row["gaia_source_id"]: row for row in _rows_as_dicts(cur)}
@@ -5521,14 +5568,15 @@ def batch_search():
         if star is None:
             results.append({
                 "query": entry, "source_id": source_id,
-                "status": "not tracked", "known_as": None, "holdings_count": None,
+                "status": "not tracked (as Gaia DR4 or DR3 id)" if entry in read_as_dr3 else "not tracked",
+                "known_as": None, "holdings_count": None,
             })
             continue
 
         known_as = ", ".join(star["name_aliases"]) if star["name_aliases"] else star["input_name"]
         results.append({
-            "query": entry, "source_id": source_id,
-            "status": "tracked", "known_as": known_as,
+            "query": entry, "source_id": source_id, "gaia_dr4_source_id": star.get("gaia_dr4_source_id"),
+            "status": "tracked (as Gaia DR3 id)" if entry in read_as_dr3 else "tracked", "known_as": known_as,
             "holdings_count": holdings_counts.get(source_id, 0),
             "adv_matches": adv_matches_by_source.get(source_id, []),
         })
@@ -5541,7 +5589,8 @@ def batch_search():
         # so they aren't silently dropped from the export.
         csv_rows = []
         for r in results:
-            base = {"query": r["query"], "source_id": r["source_id"], "status": r["status"], "known_as": r["known_as"]}
+            base = {"query": r["query"], "source_id": r["source_id"], "gaia_dr4_source_id": r.get("gaia_dr4_source_id"),
+                    "status": r["status"], "known_as": r["known_as"]}
             star_holdings = holdings_by_source_id.get(r["source_id"], []) if r["source_id"] is not None else []
             if not star_holdings:
                 csv_rows.append({**base, "archive": None, "instrument": None, "obs_date": None, "program_id": None,
@@ -5559,7 +5608,7 @@ def batch_search():
                     })
 
         return _csv_response(
-            ["query", "source_id", "status", "known_as",
+            ["query", "source_id", "gaia_dr4_source_id", "status", "known_as",
              "archive", "instrument", "obs_date", "program_id", "match_status", "match_method",
              "reduction_status", "direct_download", "archive_url"],
             csv_rows,
@@ -5577,7 +5626,8 @@ def batch_search():
         note += " Holdings counts are filtered by the advanced search options."
 
     if release == "dr4":
-        note += " Bare numeric source_ids were read as Gaia DR4; the source_id column shows each star's DR3 id."
+        note += (" Bare numeric source_ids were read as Gaia DR4, or as DR3 where no tracked star has that DR4 id"
+                 " (status says so); source_id is each star's DR3 id, gaia_dr4_source_id its DR4 id.")
     return _blank_batch(batch_error=batch_error, batch_note=note, batch_results=results, adv_active=bool(adv_filters),
                         batch_entries=entries, batch_release=release)
 

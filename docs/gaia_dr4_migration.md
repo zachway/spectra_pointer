@@ -132,6 +132,19 @@ it isn't guaranteed.
 - Not DR4-aware yet: `/overlap`, triage submissions (`proposed_gaia_source_id`
   is DR3), SIMBAD links (DR3 ids).
 
+**DR4 is the default release (2026-12-02, later that day).** A bare number
+in the star search or batch lookup is read as a Gaia DR4 source_id; if no
+tracked star has that DR4 id, it is tried as a DR3 id (then, in the star
+search, as an HR number), and the page/status says so ("tracked (as Gaia
+DR3 id)"). `dr=dr3` (the selector), `Gaia DR3 <id>`, or a batch header
+naming DR3 (`gaia_dr3_source_id`) reads DR3 only; `Gaia DR4 <id>` reads DR4
+only, with no fallback. Every link the site generates names its release:
+links from `stars` rows (search results, overlap, star and spectrum pages)
+use the DR4 id with `dr=dr4` where there is one; links from precomputed
+export tables (leaderboard, timeplots, CMD, sky map), which carry only the
+DR3 id or HR number, say `dr=dr3`. CSV downloads keep `source_id` as the
+DR3 id (for existing users' scripts) and add `gaia_dr4_source_id`.
+
 ## Inspecting
 
 ```sql
