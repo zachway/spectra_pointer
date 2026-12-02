@@ -177,6 +177,10 @@ how the app adapts its links/redirects to that subpath):
 gunicorn webapp.app:app
 ```
 
+Gaia DR4 (2026-12-02): how DR4 source_ids were added, what was run on
+production, and how to redo or undo it are in
+[docs/gaia_dr4_migration.md](docs/gaia_dr4_migration.md).
+
 ## Contributing
 
 Bug reports and pull requests are welcome via
