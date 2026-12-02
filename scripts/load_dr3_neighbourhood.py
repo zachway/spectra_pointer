@@ -29,6 +29,10 @@ fetches what's missing. A TAP chunk also marks the ids it asked about but
 got no row for as dr4_match_status 'no_counterpart' in that transaction,
 so they aren't fetched again.
 
+The TAP path logs in to the Gaia archive (prompting for the password, or
+GAIA_USER / GAIA_PASSWORD from the environment): anonymous users share a
+single 50-job queue, which was full on DR4 release day. --anonymous skips it.
+
 Usage:
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source tap --limit-chunks 1
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source files https://cdn.gea.esac.esa.int/Gaia/gdr4/.../*.csv.gz
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import getpass
 import gzip
 import io
 import logging
@@ -53,6 +58,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 GAIA_TAP_URL = "https://gea.esac.esa.int/tap-server/tap"
+# Same endpoints astroquery.gaia's login()/logout() use: a form POST that
+# sets a JSESSIONID cookie for the rest of the session.
+GAIA_LOGIN_URL = "https://gea.esac.esa.int/tap-server/login"
+GAIA_LOGOUT_URL = "https://gea.esac.esa.int/tap-server/logout"
 
 # Columns as published in gaiadr4.dr3_neighbourhood (checked against the
 # archive's TAP /tables metadata on 2026-12-02): source_id is the DR4 id.
@@ -168,26 +177,63 @@ def fetch_chunk_via_tap(service, ids: np.ndarray) -> list[tuple]:
     ]
 
 
-def load_via_tap(conn: psycopg.Connection, chunk_size: int, limit_chunks: int | None, fetch=None) -> int:
+def gaia_session(login: bool):
+    """A requests session for the Gaia archive, logged in unless
+    login=False. Anonymous users share one 50-job queue, which was full on
+    DR4 release day (HTTP 429); a logged-in user gets their own.
+
+    Credentials: GAIA_USER / GAIA_PASSWORD from the environment, else
+    prompted for (the password without echo). Never logged or stored."""
+    from sync.base import _TimeoutSession
+
+    session = _TimeoutSession(timeout=(30, 600))
+    if not login:
+        return session
+    user = os.environ.get("GAIA_USER") or input("Gaia archive username: ").strip()
+    password = os.environ.get("GAIA_PASSWORD") or getpass.getpass("Gaia archive password: ")
+    resp = session.post(GAIA_LOGIN_URL, data={"username": user, "password": password})
+    if resp.status_code != 200 or "JSESSIONID" not in session.cookies:
+        raise RuntimeError(f"Gaia archive login failed for {user!r} (HTTP {resp.status_code})")
+    logger.info("logged in to the Gaia archive as %s", user)
+    return session
+
+
+def gaia_logout(session) -> None:
+    try:
+        session.post(GAIA_LOGOUT_URL)
+    except Exception:
+        logger.warning("Gaia archive logout failed (the session expires on its own)")
+
+
+def load_via_tap(conn: psycopg.Connection, chunk_size: int, limit_chunks: int | None, fetch=None,
+                 login: bool = True) -> int:
     ids = pending_dr3_ids(conn)
     n_chunks = (len(ids) + chunk_size - 1) // chunk_size
     logger.info("%d pending DR3 ids -> %d chunk(s) of up to %d", len(ids), n_chunks, chunk_size)
+    if n_chunks == 0:
+        return 0
+    session = None
     if fetch is None:
-        from sync.base import make_tap_service
+        import pyvo
 
-        service = make_tap_service(GAIA_TAP_URL, timeout=(30, 600))
+        session = gaia_session(login)
+        service = pyvo.dal.TAPService(GAIA_TAP_URL, session=session)
         fetch = lambda chunk: fetch_chunk_via_tap(service, chunk)  # noqa: E731
     loaded = 0
-    for i in range(n_chunks):
-        if limit_chunks is not None and i >= limit_chunks:
-            break
-        chunk = ids[i * chunk_size:(i + 1) * chunk_size]
-        key = f"tap:{chunk[0]}-{chunk[-1]}"
-        t0 = time.time()
-        rows = fetch(chunk)
-        insert_rows(conn, rows, key, looked_up_ids=chunk)
-        loaded += len(rows)
-        logger.info("chunk %d/%d %s: %d ids -> %d rows in %.0fs", i + 1, n_chunks, key, len(chunk), len(rows), time.time() - t0)
+    try:
+        for i in range(n_chunks):
+            if limit_chunks is not None and i >= limit_chunks:
+                break
+            chunk = ids[i * chunk_size:(i + 1) * chunk_size]
+            key = f"tap:{chunk[0]}-{chunk[-1]}"
+            t0 = time.time()
+            rows = fetch(chunk)
+            insert_rows(conn, rows, key, looked_up_ids=chunk)
+            loaded += len(rows)
+            logger.info("chunk %d/%d %s: %d ids -> %d rows in %.0fs", i + 1, n_chunks, key, len(chunk), len(rows), time.time() - t0)
+    finally:
+        if session is not None and login:
+            gaia_logout(session)
     return loaded
 
 
@@ -263,11 +309,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("files", nargs="*", help="bulk CSV(.gz) paths or URLs (--source files)")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="DR3 ids per TAP job")
     parser.add_argument("--limit-chunks", type=int, default=None, help="stop after this many TAP jobs")
+    parser.add_argument("--anonymous", action="store_true",
+                        help="don't log in to the Gaia archive (anonymous users share one 50-job queue)")
     args = parser.parse_args(argv)
 
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         if args.source == "tap":
-            loaded = load_via_tap(conn, args.chunk_size, args.limit_chunks)
+            loaded = load_via_tap(conn, args.chunk_size, args.limit_chunks, login=not args.anonymous)
         else:
             if not args.files:
                 parser.error("--source files needs at least one file path or URL")

@@ -176,3 +176,48 @@ def test_filter_file_keeps_only_our_ids():
 def test_filter_file_rejects_unexpected_columns():
     with pytest.raises(ValueError, match="missing column"):
         load_dr3_neighbourhood.filter_file(io.StringIO("a,b\n1,2\n"), np.array([1], dtype=np.int64))
+
+
+class _FakeResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
+def test_gaia_session_logs_in_with_env_credentials(monkeypatch):
+    from sync.base import _TimeoutSession
+
+    posted = {}
+
+    def fake_post(self, url, data=None, **kwargs):
+        posted["url"], posted["data"] = url, data
+        self.cookies.set("JSESSIONID", "abc")
+        return _FakeResponse(200)
+
+    monkeypatch.setattr(_TimeoutSession, "post", fake_post)
+    monkeypatch.setenv("GAIA_USER", "someone")
+    monkeypatch.setenv("GAIA_PASSWORD", "secret")
+    session = load_dr3_neighbourhood.gaia_session(login=True)
+    assert posted["url"] == load_dr3_neighbourhood.GAIA_LOGIN_URL
+    assert posted["data"] == {"username": "someone", "password": "secret"}
+    assert session.cookies.get("JSESSIONID") == "abc"
+
+
+def test_gaia_session_failed_login_raises_without_the_password(monkeypatch):
+    from sync.base import _TimeoutSession
+
+    monkeypatch.setattr(_TimeoutSession, "post", lambda self, url, data=None, **k: _FakeResponse(401))
+    monkeypatch.setenv("GAIA_USER", "someone")
+    monkeypatch.setenv("GAIA_PASSWORD", "secret")
+    with pytest.raises(RuntimeError, match="login failed") as excinfo:
+        load_dr3_neighbourhood.gaia_session(login=True)
+    assert "secret" not in str(excinfo.value)
+
+
+def test_gaia_session_anonymous_skips_login(monkeypatch):
+    from sync.base import _TimeoutSession
+
+    def fail(*a, **k):
+        raise AssertionError("anonymous session must not log in")
+
+    monkeypatch.setattr(_TimeoutSession, "post", fail)
+    load_dr3_neighbourhood.gaia_session(login=False)
