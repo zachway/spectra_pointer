@@ -261,6 +261,20 @@ WHERE name IS NOT NULL AND trim(name) != ''
 ORDER BY normalized_name
 """
 
+# Gaia DR4 source_id -> the star's DR3 gaia_source_id / bsc_hr_number, for
+# webapp.app's DR4 search option. stars.parquet is sorted by the DR3 id
+# (see export_tables), so filtering it on gaia_dr4_source_id directly would
+# scan the whole file; this small table, sorted by the DR4 id, resolves the
+# DR4 id first and the lookup then goes through the DR3 id like any other
+# (same reasoning as star_name_index above). Empty until
+# scripts.assign_gaia_dr4_ids has run -- the webapp hides the DR4 option then.
+STAR_DR4_INDEX_QUERY = """
+SELECT gaia_dr4_source_id, gaia_source_id, bsc_hr_number
+FROM pg.stars
+WHERE gaia_dr4_source_id IS NOT NULL
+ORDER BY gaia_dr4_source_id
+"""
+
 LEADERBOARD_TOP_N = 20
 
 # Fully precomputed Leaderboard chart data — not just the raw per-(star,
@@ -1417,6 +1431,10 @@ def export_tables(database_url: str, out_dir: str) -> None:
         star_name_index_path = os.path.join(out_dir, "star_name_index.parquet")
         _atomic_copy(con, _localize(STAR_NAME_INDEX_QUERY), star_name_index_path)
         logger.info("exported star_name_index -> %s", star_name_index_path)
+
+        star_dr4_index_path = os.path.join(out_dir, "star_dr4_index.parquet")
+        _atomic_copy(con, _localize(STAR_DR4_INDEX_QUERY), star_dr4_index_path)
+        logger.info("exported star_dr4_index -> %s", star_dr4_index_path)
 
         leaderboard_path = os.path.join(out_dir, "leaderboard.parquet")
         _export_leaderboard(con, leaderboard_path)

@@ -319,6 +319,19 @@ def _make_connection() -> duckdb.DuckDBPyConnection:
             "NULL::BIGINT AS n_obs, gaia_source_id, label, NULL::REAL AS phot_g_mean_mag, bp_rp, abs_g_mag, "
             "NULL::REAL AS teff_gspphot, NULL::REAL AS logg_gspphot, NULL::REAL AS mh_gspphot FROM cmd_stars"
         )
+    # Gaia DR4 id -> DR3 id index (scripts.export_to_parquet's
+    # STAR_DR4_INDEX_QUERY). A snapshot exported before DR4 ids existed
+    # doesn't have it: stand in an empty table, which also hides the DR4
+    # search option (see _dr4_search_available).
+    try:
+        con.execute(f"CREATE VIEW star_dr4_index AS SELECT * FROM read_parquet('{source}/star_dr4_index.parquet')")
+        con.execute("SELECT 1 FROM star_dr4_index LIMIT 0")
+    except duckdb.Error:
+        con.execute("DROP VIEW IF EXISTS star_dr4_index")
+        con.execute(
+            "CREATE VIEW star_dr4_index AS SELECT NULL::BIGINT AS gaia_dr4_source_id, "
+            "NULL::BIGINT AS gaia_source_id, NULL::INTEGER AS bsc_hr_number WHERE false"
+        )
     try:
         con.execute(f"CREATE VIEW access_heatmap AS SELECT * FROM read_json_auto('{source}/access_heatmap.json')")
     except duckdb.Error:
@@ -341,6 +354,58 @@ _con = _make_connection()
 
 def get_cursor() -> duckdb.DuckDBPyConnection:
     return _con.cursor()
+
+
+def _dr4_search_available() -> bool:
+    """Whether this snapshot carries any Gaia DR4 ids -- the DR3/DR4 option
+    on source_id searches is only shown (and only honoured) when it does."""
+    return bool(_con.cursor().execute("SELECT EXISTS (SELECT 1 FROM star_dr4_index)").fetchone()[0])
+
+
+DR4_SEARCH_AVAILABLE = _dr4_search_available()
+
+
+def _requested_gaia_release() -> str:
+    """'dr3' or 'dr4': which Gaia release a bare numeric source_id in this
+    request refers to (the `dr` field on the search and batch forms). The
+    same number can be a different source in each release, so this can't
+    be guessed from the id itself. DR3 unless DR4 was asked for and this
+    snapshot has DR4 ids."""
+    release = (request.values.get("dr") or "").strip().lower()
+    return "dr4" if release == "dr4" and DR4_SEARCH_AVAILABLE else "dr3"
+
+
+@app.context_processor
+def _gaia_release_context() -> dict:
+    return {"dr4_search_available": DR4_SEARCH_AVAILABLE, "gaia_release": _requested_gaia_release()}
+
+
+# "Gaia DR3 123", "Gaia EDR3 123", "Gaia DR4 123" (SIMBAD's identifier
+# style) name their own release, whatever the form's option says.
+_GAIA_DESIGNATION_RE = re.compile(r"^\s*gaia\s*(e?dr3|dr4)\s+(\d+)\s*$", re.IGNORECASE)
+
+
+def _split_gaia_designation(query: str, release: str) -> tuple[str, str]:
+    """(query, release) with an explicit "Gaia DRn <id>" designation turned
+    into the bare id plus the release it names; anything else is returned
+    as given. EDR3 and DR3 share source_ids."""
+    m = _GAIA_DESIGNATION_RE.match(query)
+    if not m:
+        return query, release
+    return m.group(2), ("dr4" if m.group(1).lower() == "dr4" else "dr3")
+
+
+def _dr4_to_dr3_ids(cur: duckdb.DuckDBPyConnection, dr4_ids: list[int]) -> dict[int, int | None]:
+    """DR4 source_id -> the tracked star's DR3 gaia_source_id, for the DR4
+    ids we have (None for a BSC5-only star holding one)."""
+    if not dr4_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in dr4_ids)
+    cur.execute(
+        f"SELECT gaia_dr4_source_id, gaia_source_id FROM star_dr4_index WHERE gaia_dr4_source_id IN ({placeholders})",
+        list(dr4_ids),
+    )
+    return {r[0]: r[1] for r in cur.fetchall()}
 
 
 def _rows_as_dicts(cur: duckdb.DuckDBPyConnection) -> list[dict]:
@@ -1049,6 +1114,15 @@ PAGE_TEMPLATE = """
   <form method="get" action="/" id="star-form">
     <input type="text" name="q" class="search-input" placeholder="Gaia source_id or star name, e.g. Proxima Centauri" value="{{ query or '' }}" autofocus>
     <button type="submit" name="mode" value="name">Search</button>
+    {% if dr4_search_available %}
+    <label class="unmatched-toggle">
+      source_ids are Gaia
+      <select name="dr">
+        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
+        <option value="dr4"{{ " selected" if gaia_release == "dr4" else "" }}>DR4</option>
+      </select>
+    </label>
+    {% endif %}
     <label class="unmatched-toggle">
       <input type="checkbox" name="resolve_only" value="1"{{ " checked" if resolve_only else "" }}>
       Resolve coordinates only (skips the records lookup below)
@@ -1154,7 +1228,20 @@ PAGE_TEMPLATE = """
   {% if star %}
     <dl>
       {% if star.gaia_source_id is not none %}
-      <dt>Gaia source_id</dt><dd>{{ star.gaia_source_id }}</dd>
+      <dt>Gaia DR3 source_id</dt><dd>{{ star.gaia_source_id }}</dd>
+      {% if dr4_search_available %}
+      <dt>Gaia DR4 source_id</dt><dd>
+        {%- if star.gaia_dr4_source_id -%}
+          {{ star.gaia_dr4_source_id }}{% if star.dr4_match_status == "split" %} <span class="note">(DR4 resolves this DR3 source into {{ star.dr4_n_probable }} sources; this is the closest in brightness)</span>{% endif %}
+        {%- elif star.dr4_match_status == "merged" -%}
+          — <span class="note">(DR4 merges this source with another tracked star, which carries the DR4 id)</span>
+        {%- elif star.dr4_match_status in ("no_probable_match", "no_counterpart") -%}
+          — <span class="note">(no probable DR4 counterpart in ESA's DR3–DR4 cross-match)</span>
+        {%- else -%}
+          —
+        {%- endif -%}
+      </dd>
+      {% endif %}
       <dt>SIMBAD</dt><dd><a href="{{ simbad_web_url('sim-id', 'Ident=Gaia+DR3+' ~ star.gaia_source_id) }}" target="_blank" rel="noopener">open</a></dd>
       {% else %}
       <dt>Gaia source_id</dt><dd>— (no credible Gaia counterpart; tracked via Bright Star Catalogue HR {{ star.bsc_hr_number }})</dd>
@@ -1561,6 +1648,14 @@ PAGE_TEMPLATE = """
   <form method="post" action="batch" enctype="multipart/form-data" id="batch-form">
     <textarea name="names" rows="8" placeholder="4472832130942575872&#10;Proxima Centauri&#10;Barnard's Star"></textarea>
     <p><input type="file" name="file" accept=".txt,.csv"></p>
+    {% if dr4_search_available %}
+    <p><label>source_ids are Gaia
+      <select name="dr">
+        <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
+        <option value="dr4"{{ " selected" if gaia_release == "dr4" else "" }}>DR4</option>
+      </select></label>
+      <span class="note">(a header line naming DR4, e.g. <code>gaia_dr4_source_id</code>, picks DR4 by itself)</span></p>
+    {% endif %}
     <div class="adv-slot" data-adv-slot="batch">{% if adv_slot == "batch" %}{{ advanced_panel() }}{% endif %}</div>
     <p>
       <button type="submit">Look up list</button>
@@ -1597,6 +1692,7 @@ PAGE_TEMPLATE = """
     <h3>Results</h3>
     <form method="post" action="batch" class="batch-download">
       <textarea name="names" hidden>{{ batch_names_text }}</textarea>
+      <input type="hidden" name="dr" value="{{ batch_release or gaia_release }}">
       {% for name, value in adv_pairs %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
       <button type="submit" name="format" value="csv">Download these results as CSV</button>
       <span class="note">One row per holding{% if adv_active %}, filtered the same way{% endif %}. Re-runs the lookup,
@@ -1929,13 +2025,14 @@ def _not_found_error(source_id) -> tuple[str, float | None, float | None]:
     return error, ra, dec
 
 
-def _blank_batch(batch_error=None, batch_note=None, batch_results=None, adv_active=False, batch_entries=()):
+def _blank_batch(batch_error=None, batch_note=None, batch_results=None, adv_active=False, batch_entries=(),
+                 batch_release=None):
     return render_template_string(
         PAGE_TEMPLATE, query=None, star=None, holdings=None, wavelength_chart=None,
         error=None, resolved_source_id=None,
         max_name_lookups=MAX_NAME_LOOKUPS,
         batch_error=batch_error, batch_note=batch_note, batch_results=batch_results,
-        batch_names_text="\n".join(batch_entries),
+        batch_names_text="\n".join(batch_entries), batch_release=batch_release,
         active_tab="search", active_search_tab="batch",
         adv_active=adv_active,
         **_advanced_search_context(),
@@ -1976,11 +2073,15 @@ def _normalize_star_name(s: str) -> str:
     return name
 
 
-def _lookup_local_star(cur: duckdb.DuckDBPyConnection, query: str) -> dict | None:
+def _lookup_local_star(cur: duckdb.DuckDBPyConnection, query: str, release: str = "dr3") -> dict | None:
     """Match `query` against a star already tracked locally -- by
     gaia_source_id/bsc_hr_number for a numeric query, or by any cached name
     alias (case- and formatting-insensitive, see _normalize_star_name)
     otherwise -- before ever going out to SIMBAD.
+
+    release='dr4' reads a numeric query as a Gaia DR4 source_id instead,
+    resolved through star_dr4_index; no HR-number or name fallback then,
+    since a DR4 id that isn't ours is simply not tracked.
 
     This is the only way to find a source_catalog='bsc5' star by name at
     all: those have no gaia_source_id for resolve_gaia_source_id to resolve
@@ -1989,6 +2090,22 @@ def _lookup_local_star(cur: duckdb.DuckDBPyConnection, query: str) -> dict | Non
     resolution path fails outright rather than just returning a different
     star.
     """
+    if release == "dr4" and query.isdigit():
+        cur.execute(
+            "SELECT gaia_source_id, bsc_hr_number FROM star_dr4_index WHERE gaia_dr4_source_id = ? LIMIT 1",
+            [int(query)],
+        )
+        idx_row = cur.fetchone()
+        if idx_row is None:
+            return None
+        gaia_source_id, bsc_hr_number = idx_row
+        if gaia_source_id is not None:
+            cur.execute("SELECT * FROM stars WHERE gaia_source_id = ?", [gaia_source_id])
+        else:
+            cur.execute("SELECT * FROM stars WHERE bsc_hr_number = ?", [bsc_hr_number])
+        rows = _rows_as_dicts(cur)
+        return rows[0] if rows else None
+
     if query.isdigit():
         # Two separate single-column queries, not one `OR`-joined query --
         # observed that combining them defeats DuckDB's Parquet
@@ -2084,11 +2201,24 @@ def search():
 
     cur = get_cursor()
     resolved_source_id = None
-    star = _lookup_local_star(cur, query)
+    lookup_query, release = _split_gaia_designation(query, _requested_gaia_release())
+    if release == "dr4" and not DR4_SEARCH_AVAILABLE:
+        return _blank(query=query, error="Gaia DR4 source_id search isn't available yet.")
+    if lookup_query != query and release == "dr3":
+        # An explicit "Gaia DR3 <id>" is a DR3 source_id only -- not also
+        # an HR number, as a bare number can be.
+        cur.execute("SELECT * FROM stars WHERE gaia_source_id = ?", [int(lookup_query)])
+        rows = _rows_as_dicts(cur)
+        star = rows[0] if rows else None
+    else:
+        star = _lookup_local_star(cur, lookup_query, release)
+    if star is None and release == "dr4" and lookup_query.isdigit():
+        # Not a DR3 id, so no DR3 position lookup to offer (see _not_found_error).
+        return _blank(query=query, error=f"No tracked star with Gaia DR4 source_id {lookup_query}.")
+    if star is None and lookup_query.isdigit():
+        error, ra, dec = _not_found_error(lookup_query)
+        return _blank(query=query, error=error, error_ra=ra, error_dec=dec)
     if star is None:
-        if query.isdigit():
-            error, ra, dec = _not_found_error(query)
-            return _blank(query=query, error=error, error_ra=ra, error_dec=dec)
         # SIMBAD's TAP service goes down periodically. Say so plainly
         # rather than a generic error or (worse) a misleading "not found".
         if not _simbad_available():
@@ -5220,6 +5350,7 @@ BATCH_HEADER_LABELS = frozenset({
     "source_id", "sourceid", "source", "source_ids",
     "gaia_source_id", "gaia_sourceid", "gaia_id", "gaiaid", "gaia_dr3_source_id", "gaia_dr3_id",
     "dr3_source_id", "dr3_id",
+    "gaia_dr4_source_id", "gaia_dr4_id", "dr4_source_id", "dr4_id",
     "id", "ids", "identifier", "identifiers", "main_id", "designation",
     "name", "names", "star", "stars", "star_name", "starname", "star_names",
     "target", "targets", "target_name", "targetname",
@@ -5253,8 +5384,16 @@ def batch_search():
     if not entries:
         return _blank_batch(batch_error="No names or source_ids found in the upload.", adv_active=bool(adv_filters))
 
-    id_entries = [e for e in entries if e.isdigit()]
-    name_entries = [e for e in entries if not e.isdigit()]
+    # Which release bare numeric ids belong to: the form's option, or DR4 if
+    # the skipped header line says so (e.g. "gaia_dr4_source_id"). "Gaia
+    # DR3/DR4 <id>" entries name their own release either way.
+    release = _requested_gaia_release()
+    if skipped_header and DR4_SEARCH_AVAILABLE and "dr4" in skipped_header.lower():
+        release = "dr4"
+    parsed = {e: _split_gaia_designation(e, release) for e in entries}
+
+    id_entries = [e for e in entries if parsed[e][0].isdigit()]
+    name_entries = [e for e in entries if not parsed[e][0].isdigit()]
 
     truncated = 0
     name_cap = _simbad_name_lookup_cap() if name_entries else MAX_NAME_LOOKUPS
@@ -5279,14 +5418,25 @@ def batch_search():
             except (DALServiceError, requests.RequestException):
                 batch_error = simbad_down_error
 
-    all_source_ids = sorted({int(e) for e in id_entries} | set(name_to_source_id.values()))
+    cur = get_cursor()
+    # Everything below is keyed on the DR3 gaia_source_id; DR4 ids are
+    # translated to it first (one lookup against star_dr4_index).
+    dr4_entry_ids = sorted({int(parsed[e][0]) for e in id_entries if parsed[e][1] == "dr4"})
+    dr3_by_dr4 = _dr4_to_dr3_ids(cur, dr4_entry_ids)
+
+    def entry_source_id(entry: str) -> int | None:
+        lookup, entry_release = parsed[entry]
+        if not lookup.isdigit():
+            return name_to_source_id.get(entry)
+        return int(lookup) if entry_release == "dr3" else dr3_by_dr4.get(int(lookup))
+
+    all_source_ids = sorted({sid for e in entries if (sid := entry_source_id(e)) is not None})
 
     tracked: dict[int, dict] = {}
     holdings_counts: dict[int, int] = {}
     adv_matches_by_source: dict[int, list[str]] = {}
     holdings_by_source_id: dict[int, list[dict]] = {}
     if all_source_ids:
-        cur = get_cursor()
         # A literal IN (?, ?, ...) list, not list_contains(?, gaia_source_id)
         # -- gaia_source_id is bare on one side of a real comparison operator
         # this way, so DuckDB's Parquet row-group min/max pruning can still
@@ -5353,15 +5503,14 @@ def batch_search():
 
     results = []
     for entry in entries:
-        if entry.isdigit():
-            source_id = int(entry)
-        else:
-            source_id = name_to_source_id.get(entry)
+        source_id = entry_source_id(entry)
 
         if source_id is None:
+            is_dr4_id = parsed[entry][0].isdigit()
             results.append({
                 "query": entry, "source_id": None,
-                "status": "not resolved via SIMBAD", "known_as": None, "holdings_count": None,
+                "status": "not tracked (Gaia DR4 source_id)" if is_dr4_id else "not resolved via SIMBAD",
+                "known_as": None, "holdings_count": None,
             })
             continue
 
@@ -5424,8 +5573,10 @@ def batch_search():
     if adv_filters:
         note += " Holdings counts are filtered by the advanced search options."
 
+    if release == "dr4":
+        note += " Bare numeric source_ids were read as Gaia DR4; the source_id column shows each star's DR3 id."
     return _blank_batch(batch_error=batch_error, batch_note=note, batch_results=results, adv_active=bool(adv_filters),
-                        batch_entries=entries)
+                        batch_entries=entries, batch_release=release)
 
 
 # =============================================================================

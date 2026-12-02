@@ -57,6 +57,19 @@ CREATE TABLE stars (
     -- in ways that break pure positional matching even with correct PM.
     name_aliases         TEXT[],
     added_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Gaia DR4 counterpart, from ESA's gaiadr4.dr3_neighbourhood via
+    -- scripts.assign_gaia_dr4_ids (see db/migrations/0018_gaia_dr4_mapping.sql
+    -- for what each dr4_match_status means). NULL dr4_checked_at = not
+    -- assigned yet. Only the DR3 gaia_source_id is used for matching.
+    gaia_dr4_source_id        BIGINT,
+    dr4_match_status          TEXT CHECK (dr4_match_status IN (
+                                  'matched', 'split', 'merged', 'no_probable_match', 'no_counterpart'
+                              )),
+    dr4_angular_distance      REAL,     -- as given by ESA; no unit in the DR4 metadata, mas going by DR3's dr2_neighbourhood and Proxima Cen's 0.32
+    dr4_magnitude_difference  REAL,     -- G mag, as given by ESA
+    dr4_n_probable            SMALLINT,
+    dr4_merged_into_star_id   BIGINT REFERENCES stars(star_id),
+    dr4_checked_at            TIMESTAMPTZ,
 
     CHECK (
         (source_catalog = 'gaia' AND gaia_source_id IS NOT NULL AND bsc_hr_number IS NULL)
@@ -71,6 +84,7 @@ CREATE TABLE stars (
 -- stopped scaling once the catalog passed ~1M rows (observed: single
 -- pages of date-heavy archives like ESO/MAST took minutes to over an hour).
 CREATE INDEX q3c_stars_idx ON stars (q3c_ang2ipix(ra, dec));
+CREATE UNIQUE INDEX stars_gaia_dr4_source_id_key ON stars (gaia_dr4_source_id) WHERE gaia_dr4_source_id IS NOT NULL;
 
 CREATE TABLE archives (
     archive_code            TEXT PRIMARY KEY,   -- e.g. 'gemini', 'sdss_v_optical', 'carmenes'
@@ -420,6 +434,28 @@ CREATE INDEX gaia_source_lite_mirror_source_id_brin
 -- prevents double-loading a file.
 CREATE TABLE gaia_source_lite_mirror_load_log (
     filename    TEXT PRIMARY KEY,
+    row_count   BIGINT NOT NULL,
+    loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Rows of ESA's gaiadr4.dr3_neighbourhood for the DR3 source_ids tracked in
+-- stars only, loaded by scripts.load_dr3_neighbourhood (from a chunked TAP
+-- upload of our ids, or ESA's bulk files once published) -- see
+-- db/migrations/0018_gaia_dr4_mapping.sql. The load log keeps that load
+-- resumable: one row per TAP chunk or bulk file.
+CREATE TABLE gaia_dr3_dr4_neighbourhood (
+    dr3_source_id              BIGINT NOT NULL,
+    dr4_source_id              BIGINT NOT NULL,
+    angular_distance           REAL,
+    magnitude_difference       REAL,
+    proper_motion_propagation  BOOLEAN,
+    probable_match             BOOLEAN
+);
+
+CREATE INDEX gaia_dr3_dr4_neighbourhood_dr3_idx ON gaia_dr3_dr4_neighbourhood (dr3_source_id);
+
+CREATE TABLE gaia_dr3_dr4_neighbourhood_load_log (
+    chunk_key   TEXT PRIMARY KEY,
     row_count   BIGINT NOT NULL,
     loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );

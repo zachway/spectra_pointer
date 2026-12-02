@@ -78,6 +78,7 @@ WEBAPP_TEST_ID_HIGH = TEST_ID_HIGH + 1000
 WEBAPP_TEST_STAR_1 = WEBAPP_TEST_ID_LOW + 1
 WEBAPP_TEST_STAR_2 = WEBAPP_TEST_ID_LOW + 2
 WEBAPP_TEST_STAR_3 = WEBAPP_TEST_ID_LOW + 3
+WEBAPP_TEST_DR4_ID_OF_STAR_1 = WEBAPP_TEST_STAR_2
 WEBAPP_TEST_ARCHIVE_CODE = "webapp_test"
 # Second archive for the Overlap search tests: holds star1 (so star1 is the
 # one star in the webapp_test/webapp_test_b overlap) and star3 (B-only, so
@@ -138,6 +139,14 @@ def spectra_data_dir(tmp_path_factory):
             "INSERT INTO stars (gaia_source_id, ra, dec, phot_g_mean_mag, parallax, input_name, name_aliases) "
             "VALUES (%s, 83.82208, -5.39111, 6.2, 12.0, 'TEST STAR TWO', ARRAY['TEST STAR TWO'])",
             (WEBAPP_TEST_STAR_2,),
+        )
+        # Star 1's Gaia DR4 id is deliberately star 2's DR3 id: the same
+        # number names different sources in the two releases, which is what
+        # the DR3/DR4 search option has to get right.
+        cur.execute(
+            "UPDATE stars SET gaia_dr4_source_id = %s, dr4_match_status = 'matched', dr4_n_probable = 1, "
+            "dr4_checked_at = now() WHERE gaia_source_id = %s",
+            (WEBAPP_TEST_DR4_ID_OF_STAR_1, WEBAPP_TEST_STAR_1),
         )
         cur.execute("SELECT star_id FROM stars WHERE gaia_source_id = %s", (WEBAPP_TEST_STAR_1,))
         star1_id = cur.fetchone()[0]
