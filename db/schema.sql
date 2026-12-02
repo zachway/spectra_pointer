@@ -70,6 +70,20 @@ CREATE TABLE stars (
     dr4_n_probable            SMALLINT,
     dr4_merged_into_star_id   BIGINT REFERENCES stars(star_id),
     dr4_checked_at            TIMESTAMPTZ,
+    -- Which release ra/dec/ref_epoch/pmra/pmdec (and parallax, G/BP/RP)
+    -- currently hold. scripts.switch_stars_to_dr4 moves stars with a DR4 id
+    -- to DR4 and keeps their DR3 values in dr3_* (see
+    -- db/migrations/0019_gaia_dr4_astrometry.sql); 'bsc5' rows never switch.
+    astrometry_release        TEXT NOT NULL DEFAULT 'dr3' CHECK (astrometry_release IN ('dr3', 'dr4', 'bsc5')),
+    dr3_ra                    DOUBLE PRECISION,
+    dr3_dec                   DOUBLE PRECISION,
+    dr3_ref_epoch             DOUBLE PRECISION,
+    dr3_pmra                  DOUBLE PRECISION,
+    dr3_pmdec                 DOUBLE PRECISION,
+    dr3_parallax              REAL,
+    dr3_phot_g_mean_mag       REAL,
+    dr3_phot_bp_mean_mag      REAL,
+    dr3_phot_rp_mean_mag      REAL,
 
     CHECK (
         (source_catalog = 'gaia' AND gaia_source_id IS NOT NULL AND bsc_hr_number IS NULL)
@@ -458,4 +472,48 @@ CREATE TABLE gaia_dr3_dr4_neighbourhood_load_log (
     chunk_key   TEXT PRIMARY KEY,
     row_count   BIGINT NOT NULL,
     loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Every Gaia DR4 source (~2.8 billion, the full all_source set), from the
+-- Flatiron mirror via scripts.load_gaia_dr4_mirror -- the DR4 counterpart of
+-- gaia_source_lite_mirror. ref_epoch varies per source in DR4. BRIN for the
+-- same reason as gaia_source_lite_mirror: loaded in HEALPix (source_id)
+-- order. See db/migrations/0019_gaia_dr4_astrometry.sql.
+CREATE TABLE gaia_dr4_source_mirror (
+    source_id         BIGINT NOT NULL,
+    ra                DOUBLE PRECISION NOT NULL,
+    dec               DOUBLE PRECISION NOT NULL,
+    ref_epoch         REAL NOT NULL,
+    pmra              REAL,
+    pmdec             REAL,
+    parallax          REAL,
+    phot_g_mean_mag   REAL,
+    phot_bp_mean_mag  REAL,
+    phot_rp_mean_mag  REAL,
+    in_gaia_source    BOOLEAN
+);
+
+CREATE INDEX gaia_dr4_source_mirror_source_id_brin ON gaia_dr4_source_mirror USING BRIN (source_id);
+
+CREATE TABLE gaia_dr4_source_mirror_load_log (
+    region       TEXT PRIMARY KEY,
+    row_count    BIGINT NOT NULL,
+    star_rows    BIGINT NOT NULL,
+    loaded_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The mirror rows for our own stars' DR4 ids, copied out during the load;
+-- what scripts.switch_stars_to_dr4 reads.
+CREATE TABLE gaia_dr4_star_astrometry (
+    source_id         BIGINT PRIMARY KEY,
+    ra                DOUBLE PRECISION NOT NULL,
+    dec               DOUBLE PRECISION NOT NULL,
+    ref_epoch         REAL NOT NULL,
+    pmra              REAL,
+    pmdec             REAL,
+    parallax          REAL,
+    phot_g_mean_mag   REAL,
+    phot_bp_mean_mag  REAL,
+    phot_rp_mean_mag  REAL,
+    in_gaia_source    BOOLEAN
 );

@@ -689,7 +689,10 @@ def test_cmd_page_works_against_snapshot_without_preset_tables(spectra_data_dir,
     )
     env = {**os.environ, "SPECTRA_DATA_DIR": str(tmp_path)}
     env.pop("SPECTRA_DATA_URL", None)
-    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    # Bounded: this process doesn't get the client fixture's network stubs
+    # (live SIMBAD server probing), and a stalled probe once hung the whole
+    # suite here instead of failing (2026-12-02).
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr[-3000:]
 
 

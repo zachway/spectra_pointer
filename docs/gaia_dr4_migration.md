@@ -221,7 +221,39 @@ on release day came right after one did.
   while a file load is in progress. The Flatiron mode filters on all
   unchecked stars and skips existing pairs instead.
 
-## Step 2 (not started)
+## Step 2, part 1: DR4 is the default astrometry
+
+Decided 2026-12-02: DR4 replaces DR3 as the astrometry stars are matched
+with (the DR3 values are kept), and the DR4 mirror holds the full ~2.8B
+`all_source` set, not just the 2.0B `gaia_source` subset.
+
+- **Migration `0019_gaia_dr4_astrometry.sql`:** `stars.astrometry_release`
+  (`dr3`/`dr4`/`bsc5`) and `dr3_ra … dr3_phot_rp_mean_mag` (the DR3 values
+  of a switched star); `gaia_dr4_source_mirror` (+ load log) and
+  `gaia_dr4_star_astrometry` (the mirror rows for our stars).
+- **Source:** Flatiron `dr4/All-source/AllSourceAstrometry` (2,817 files)
+  and `AllSourcePhotometry` (3,409 files), split into the same 1,788
+  `region=` directories with different numbers of files per region.
+  `scripts/load_gaia_dr4_mirror.py` reads only the needed columns of both
+  per region with DuckDB over HTTP (~4 s for a 2.6M-source region), joins
+  them on `source_id`, COPYs the result, copies our stars' rows, and logs
+  the region, in one transaction per region. In region 000, 30% of
+  sources are in `gaia_source` and 81% have G. **`ref_epoch` varies per
+  source** in `all_source` (e.g. 2014.68, 2019.50), so it's stored per row;
+  the matcher already propagates from each star's own epoch.
+- **`scripts/switch_stars_to_dr4.py`:** for `matched`/`split` stars, copies
+  the DR3 values to `dr3_*` and writes DR4 into `ra, dec, ref_epoch, pmra,
+  pmdec` (as one set) and `parallax`, G/BP/RP (DR4 where present, else the
+  DR3 value). Not switched: stars without a DR4 id, BSC5 stars, and stars
+  whose DR4 solution has no proper motion while DR3's does. `--dry-run`,
+  `--undo`, and `--new-stars` (weekly, after the DR4 assignment, reading
+  the mirror).
+- The star page labels the position with its release and epoch.
+- Not changed by this: GSP-Phot Teff/logg/[M/H] (still DR3), `has_gaia_rvs`
+  / `has_xp_continuous` (still DR3), and the positional fallback (still
+  draws candidates from the DR3 mirror until the fallback PR).
+
+## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check
 on ESA's mapping: the ~15M positional holdings (re-match; registers DR4-only

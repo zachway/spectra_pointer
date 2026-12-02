@@ -522,21 +522,32 @@ def _load_mirror_files(conn, base_url, todo, wanted, workers, session, key_for) 
 HEALPIX_LEVEL = 12
 
 
-def region_spans(files: list[tuple[str, str]]) -> list[tuple[int, int, str, str]]:
-    """(first level-12 cell, end cell (exclusive), md5, rel) per file, sorted."""
+def region_of(rel: str) -> str:
+    """The region=<name> of a mirror file path."""
     import re
 
+    m = re.search(r"region=([0-9A-Fa-f][0-3]*)/", rel)
+    if not m:
+        raise ValueError(f"unexpected mirror path {rel!r}")
+    return m.group(1)
+
+
+def region_cell_range(region: str) -> tuple[int, int]:
+    """(first level-12 HEALPix cell, end cell exclusive) of a region name.
+    Source ids in it run from first << 35 to (end << 35) - 1."""
+    idx = int(region[0], 16)
+    for ch in region[1:]:
+        idx = idx * 4 + int(ch)
+    scale = 4 ** (HEALPIX_LEVEL - (len(region) - 1))
+    return idx * scale, (idx + 1) * scale
+
+
+def region_spans(files: list[tuple[str, str]]) -> list[tuple[int, int, str, str]]:
+    """(first level-12 cell, end cell (exclusive), md5, rel) per file, sorted."""
     spans = []
     for md5, rel in files:
-        m = re.search(r"region=([0-9A-Fa-f])([0-3]*)/", rel)
-        if not m:
-            raise ValueError(f"unexpected mirror path {rel!r}")
-        idx = int(m.group(1), 16)
-        for ch in m.group(2):
-            idx = idx * 4 + int(ch)
-        depth = len(m.group(2))
-        scale = 4 ** (HEALPIX_LEVEL - depth)
-        spans.append((idx * scale, (idx + 1) * scale, md5, rel))
+        lo, hi = region_cell_range(region_of(rel))
+        spans.append((lo, hi, md5, rel))
     spans.sort()
     return spans
 
