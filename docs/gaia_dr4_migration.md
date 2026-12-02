@@ -266,6 +266,32 @@ with (the DR3 values are kept), and the DR4 mirror holds the full ~2.8B
   / `has_xp_continuous` (still DR3), and the positional fallback (still
   draws candidates from the DR3 mirror until the fallback PR).
 
+### Where things stand (end of 2026-12-02) and what to run next
+
+- The full DR4 mirror load was started at 15:54 in tmux `dr4mirror` on
+  morgan (log `dr4_mirror_20261202.log` in the checkout), ~190k rows/s,
+  expected to finish ~20:00. Check it ended with
+  `EXIT=0` and no `ERROR` lines; if not, re-run the same command
+  (`venv/bin/python -m scripts.load_gaia_dr4_mirror`) — it resumes at the
+  first region not in `gaia_dr4_source_mirror_load_log` (1,788 regions in
+  all).
+- **The bulk astrometry switch has NOT been run.** Next, on morgan in the
+  checkout, in tmux:
+
+  ```
+  venv/bin/python -m scripts.switch_stars_to_dr4 --dry-run   # counts only
+  venv/bin/python -m scripts.switch_stars_to_dr4             # the switch
+  /nfs/morgan/users/way/miniconda3/envs/pg/bin/psql "$DATABASE_URL" -c "VACUUM ANALYZE stars"
+  venv/bin/python -m scripts.export_to_parquet --out-dir ~/public_html/spectra_data
+  ```
+
+  then redeploy on joy (pull, restart gunicorn). Expect roughly the 17.5M
+  matched/split stars minus the few without DR4 proper motion. Undo:
+  `switch_stars_to_dr4 --undo`.
+- The weekly cron's `switch_stars_to_dr4 --new-stars` does nothing until
+  that bulk switch has been run by hand, and afterwards only switches stars
+  newly given a DR4 id — it never makes the bulk switch itself.
+
 ## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check

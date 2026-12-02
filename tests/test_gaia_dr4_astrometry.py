@@ -99,14 +99,36 @@ def test_switch_moves_eligible_stars_to_dr4_and_undo_restores(aconn):
                               None, None, None, None)
 
 
-def test_new_stars_fetch_their_rows_from_the_mirror(aconn):
-    _add_star(aconn, 1, dr4_off=1)
+def test_new_stars_mode_never_does_the_bulk_switch(aconn):
+    _add_star(aconn, 1, dr4_off=1)   # staged by the mirror load, not switched by hand yet
+    _add_star(aconn, 2, dr4_off=2)   # added after the load: only in the mirror
+    _stage(aconn, [(1, 10.1, 20.1, 2017.5, 6.0, -3.1, 2.1, 10.2, 10.6, 9.6)])
     aconn.execute(
         "INSERT INTO gaia_dr4_source_mirror VALUES (%s, 11.0, 21.0, 2017.5, 1.0, 1.0, 1.0, 9.0, 9.5, 8.5, true)",
-        (R_LO + 1,),
+        (R_LO + 2,),
     )
-    switch_stars_to_dr4.switch(aconn, new_stars=True)
-    assert _get(aconn, 1)[:4] == ("dr4", 11.0, 21.0, 2017.5)
+    # Before the full switch has been run by hand: a no-op (the weekly cron).
+    assert switch_stars_to_dr4.switch(aconn, new_stars=True) == 0
+    assert _get(aconn, 1)[0] == "dr3" and _get(aconn, 2)[0] == "dr3"
+
+    # After a full switch, --new-stars switches just the newly assigned star.
+    switch_stars_to_dr4.switch(aconn)
+    assert _get(aconn, 1)[0] == "dr4" and _get(aconn, 2)[0] == "dr3"
+    assert switch_stars_to_dr4.switch(aconn, new_stars=True) == 1
+    assert _get(aconn, 2)[:4] == ("dr4", 11.0, 21.0, 2017.5)
+
+
+def test_new_stars_mode_leaves_other_staged_stars_alone(aconn):
+    _add_star(aconn, 1, dr4_off=1)
+    _add_star(aconn, 3, dr4_off=3)
+    _stage(aconn, [(1, 10.1, 20.1, 2017.5, 6.0, -3.1, 2.1, 10.2, 10.6, 9.6)])
+    switch_stars_to_dr4.switch(aconn)  # star 1 switched; star 3 not staged
+    aconn.execute("UPDATE stars SET astrometry_release = 'dr3', ra = 10.0 WHERE gaia_source_id = %s",
+                  (TEST_ID_LOW + 1,))  # pretend star 1 is a staged-but-unswitched star
+    aconn.execute("UPDATE stars SET astrometry_release = 'dr4' WHERE gaia_source_id = %s",
+                  (TEST_ID_LOW + 3,))  # some star is on DR4, so the mode is active
+    assert switch_stars_to_dr4.switch(aconn, new_stars=True) == 0  # star 1 had its row already: not "new"
+    assert _get(aconn, 1)[0] == "dr3"
 
 
 def _write_parquet(path, columns, rows):
