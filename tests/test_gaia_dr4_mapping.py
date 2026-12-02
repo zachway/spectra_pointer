@@ -209,6 +209,118 @@ def test_filter_file_rejects_unexpected_columns():
         load_dr3_neighbourhood.filter_file(io.StringIO("a,b\n1,2\n"), np.array([1], dtype=np.int64))
 
 
+def _write_parquet(path, rows):
+    """rows: (dr4 source_id, dr3_source_id, dist, dmag, pmprop, probable)"""
+    import duckdb
+
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE t (source_id BIGINT, dr3_source_id BIGINT, angular_distance FLOAT, "
+        "magnitude_difference FLOAT, proper_motion_propagation BOOLEAN, probable_match BOOLEAN)"
+    )
+    con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", rows)
+    con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
+    con.close()
+
+
+class _MirrorSession:
+    """Serves files from a local directory the way the mirror does over HTTP."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def get(self, url, stream=False):
+        rel = url.split("/MIRROR/", 1)[1]
+        return _MirrorResponse((self.root / rel).read_bytes())
+
+
+class _MirrorResponse:
+    def __init__(self, data):
+        self.data = data
+        self.text = data.decode(errors="replace")
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, size):
+        for i in range(0, len(self.data), size):
+            yield self.data[i:i + size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _build_mirror(tmp_path, files, bad_md5=()):
+    """files: {relative path: rows}; returns the mirror's base URL."""
+    import hashlib
+
+    lines = []
+    for rel, rows in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _write_parquet(p, rows)
+        md5 = "0" * 32 if rel in bad_md5 else hashlib.md5(p.read_bytes()).hexdigest()
+        lines.append(f"{md5}  ./{rel}")
+    (tmp_path / "_MD5SUM.txt").write_text("\n".join(lines) + "\n")
+    return "https://example.invalid/MIRROR"
+
+
+def test_mirror_load_filters_dedupes_resumes_and_reports_bad_files(nconn, tmp_path, monkeypatch):
+    monkeypatch.setattr(load_dr3_neighbourhood, "DOWNLOAD_RETRIES", 1)
+    _add_stars(nconn, [1, 2, 3])
+    s1, s2 = TEST_ID_LOW + 1, TEST_ID_LOW + 2
+    # A row for star 1 the TAP path already loaded.
+    _add_rows(nconn, [(1, 1, 0.1, 0.01, True)], "tap:test")
+    base = _build_mirror(tmp_path, {
+        "data/region=000/a.parquet": [
+            (DR4_BASE + 1, s1, 0.1, 0.01, True, True),     # same as the TAP row: skipped
+            (DR4_BASE + 7, 123, 0.1, 0.0, True, True),      # not one of ours
+        ],
+        "data/region=001/b.parquet": [
+            (DR4_BASE + 2, s1, 800.0, 9.0, True, False),    # star 1's second neighbour, another file
+            (DR4_BASE + 3, s2, 0.2, None, True, True),      # NULL magnitude difference
+        ],
+        "data/region=002/c.parquet": [(DR4_BASE + 4, TEST_ID_LOW + 3, 0.1, 0.0, True, True)],
+    }, bad_md5={"data/region=002/c.parquet"})
+    factory = lambda: _MirrorSession(tmp_path)  # noqa: E731
+
+    loaded, failed = load_dr3_neighbourhood.load_from_mirror(nconn, base, workers=2, session_factory=factory)
+    assert loaded == 2
+    assert failed == ["data/region=002/c.parquet"]
+    with nconn.cursor() as cur:
+        cur.execute(
+            "SELECT dr3_source_id, dr4_source_id, magnitude_difference, probable_match "
+            "FROM gaia_dr3_dr4_neighbourhood ORDER BY dr3_source_id, dr4_source_id"
+        )
+        assert cur.fetchall() == [
+            (s1, DR4_BASE + 1, pytest.approx(0.01), True),
+            (s1, DR4_BASE + 2, pytest.approx(9.0), False),
+            (s2, DR4_BASE + 3, None, True),
+        ]
+        cur.execute("SELECT chunk_key FROM gaia_dr3_dr4_neighbourhood_load_log ORDER BY 1")
+        assert [r[0] for r in cur.fetchall()] == ["data/region=000/a.parquet", "data/region=001/b.parquet", "tap:test"]
+
+    # Re-run: only the failed file is attempted (still bad -> still failed).
+    loaded, failed = load_dr3_neighbourhood.load_from_mirror(nconn, base, workers=2, session_factory=factory)
+    assert (loaded, failed) == (0, ["data/region=002/c.parquet"])
+
+    # After every file is in, --complete marks the rest.
+    assign_gaia_dr4_ids.assign(nconn)
+    assert _star(nconn, 1)[:3] == (DR4_BASE + 1, "matched", 1)
+    assert _star(nconn, 2)[:2] == (DR4_BASE + 3, "matched")
+
+
+def test_list_mirror_files_parses_md5sum():
+    class S:
+        def get(self, url):
+            return _MirrorResponse(b"abc  ./data/region=000/x.parquet\nfff  ./_readme.txt\n\n")
+
+    assert load_dr3_neighbourhood.list_mirror_files("u", S()) == [("abc", "data/region=000/x.parquet")]
+
+
 class _FakeResponse:
     def __init__(self, status_code):
         self.status_code = status_code
