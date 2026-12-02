@@ -1,0 +1,178 @@
+"""scripts.load_dr3_neighbourhood + scripts.assign_gaia_dr4_ids (step 1 of
+the Gaia DR4 migration). Runs against the local test database; the
+neighbourhood tables are emptied before and after each test (they hold
+nothing else there)."""
+
+import io
+
+import numpy as np
+import pytest
+
+from conftest import TEST_ID_LOW
+from scripts import assign_gaia_dr4_ids, load_dr3_neighbourhood
+
+DR4_BASE = 800_000_000_000_000_000  # synthetic DR4 ids, outside every DR3 test range
+
+
+def _clear_neighbourhood(conn):
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM gaia_dr3_dr4_neighbourhood")
+        cur.execute("DELETE FROM gaia_dr3_dr4_neighbourhood_load_log")
+    conn.commit()
+
+
+@pytest.fixture
+def nconn(conn):
+    _clear_neighbourhood(conn)
+    yield conn
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE stars SET gaia_dr4_source_id = NULL, dr4_merged_into_star_id = NULL "
+            "WHERE gaia_dr4_source_id BETWEEN %s AND %s OR dr4_merged_into_star_id IS NOT NULL",
+            (DR4_BASE, DR4_BASE + 10_000),
+        )
+    conn.commit()
+    _clear_neighbourhood(conn)
+
+
+def _add_stars(conn, offsets):
+    with conn.cursor() as cur:
+        for off in offsets:
+            cur.execute("INSERT INTO stars (gaia_source_id, ra, dec) VALUES (%s, 1.0, 1.0)", (TEST_ID_LOW + off,))
+    conn.commit()
+
+
+def _add_rows(conn, rows, chunk_key, looked_up=None):
+    """rows: (dr3 offset, dr4 offset, dist, dmag, probable); looked_up: the
+    dr3 offsets a TAP chunk asked about."""
+    load_dr3_neighbourhood.insert_rows(
+        conn,
+        [(TEST_ID_LOW + a, DR4_BASE + b, dist, dmag, True, prob) for a, b, dist, dmag, prob in rows],
+        chunk_key,
+        looked_up_ids=None if looked_up is None else [TEST_ID_LOW + o for o in looked_up],
+    )
+
+
+def _star(conn, off):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT gaia_dr4_source_id, dr4_match_status, dr4_n_probable, dr4_merged_into_star_id, "
+            "dr4_checked_at IS NOT NULL, star_id FROM stars WHERE gaia_source_id = %s",
+            (TEST_ID_LOW + off,),
+        )
+        return cur.fetchone()
+
+
+def _tap_key(lo, hi):
+    return f"tap:{TEST_ID_LOW + lo}-{TEST_ID_LOW + hi}"
+
+
+def test_assign_covers_every_outcome(nconn):
+    _add_stars(nconn, range(1, 8))
+    _add_rows(nconn, [
+        (1, 1, 0.01, 0.02, True),                       # matched
+        (2, 2, 0.20, 0.70, True), (2, 3, 0.05, 0.10, True),  # split: smaller |dmag| (DR4 +3) wins
+        (3, 4, 0.30, 0.50, True), (4, 4, 0.10, 0.05, True),  # merge: star 4 matches better
+        (5, 5, 2.00, 3.00, False),                      # rows, none probable
+    ], _tap_key(1, 6), looked_up=range(1, 7))
+    # star 6: asked about in that TAP chunk, no rows -> no_counterpart
+    # star 7: never looked up -> left pending
+
+    assign_gaia_dr4_ids.assign(nconn)
+
+    assert _star(nconn, 1)[:3] == (DR4_BASE + 1, "matched", 1)
+    assert _star(nconn, 2)[:3] == (DR4_BASE + 3, "split", 2)
+    star4_id = _star(nconn, 4)[5]
+    assert _star(nconn, 4)[:2] == (DR4_BASE + 4, "matched")
+    assert _star(nconn, 3)[:4] == (None, "merged", 1, star4_id)
+    assert _star(nconn, 5)[:3] == (None, "no_probable_match", 0)
+    assert _star(nconn, 6)[:2] == (None, "no_counterpart")
+    assert _star(nconn, 7)[1] is None and _star(nconn, 7)[4] is False
+
+
+def test_complete_flag_marks_unloaded_stars_without_counterpart(nconn):
+    _add_stars(nconn, [1])
+    assign_gaia_dr4_ids.assign(nconn)
+    assert _star(nconn, 1)[4] is False
+    assign_gaia_dr4_ids.assign(nconn, complete=True)
+    assert _star(nconn, 1)[1] == "no_counterpart"
+
+
+def test_existing_holder_keeps_its_dr4_id_on_a_later_run(nconn):
+    _add_stars(nconn, [1])
+    _add_rows(nconn, [(1, 1, 0.5, 0.5, True)], _tap_key(1, 1))
+    assign_gaia_dr4_ids.assign(nconn)
+    holder = _star(nconn, 1)[5]
+
+    # A star added later that matches the same DR4 source better still
+    # doesn't take it from the star that already holds it.
+    _add_stars(nconn, [2])
+    _add_rows(nconn, [(2, 1, 0.01, 0.01, True)], _tap_key(2, 2))
+    assign_gaia_dr4_ids.assign(nconn)
+    assert _star(nconn, 1)[:2] == (DR4_BASE + 1, "matched")
+    assert _star(nconn, 2)[:4] == (None, "merged", 1, holder)
+
+    # --redo recomputes from scratch: now the better match wins.
+    assign_gaia_dr4_ids.assign(nconn, redo=True)
+    assert _star(nconn, 2)[:2] == (DR4_BASE + 1, "matched")
+    assert _star(nconn, 1)[1] == "merged"
+
+
+def test_dry_run_rolls_back(nconn):
+    _add_stars(nconn, [1])
+    _add_rows(nconn, [(1, 1, 0.01, 0.02, True)], _tap_key(1, 1))
+    summary = assign_gaia_dr4_ids.assign(nconn, dry_run=True)
+    assert summary.get("matched", 0) >= 1
+    assert _star(nconn, 1)[4] is False
+
+
+def test_tap_load_is_chunked_and_resumable(nconn):
+    _add_stars(nconn, [1, 2, 3])
+    ours = {TEST_ID_LOW + i for i in (1, 2, 3)}
+    calls = []
+
+    def fake_fetch(chunk):
+        calls.append([int(x) for x in chunk])
+        # star 3 has no DR4 neighbour at all
+        return [(int(x), DR4_BASE + int(x) - TEST_ID_LOW, 0.01, 0.0, True, True)
+                for x in chunk if int(x) in ours and int(x) != TEST_ID_LOW + 3]
+
+    load_dr3_neighbourhood.load_via_tap(nconn, chunk_size=2, limit_chunks=None, fetch=fake_fetch)
+    fetched = {i for c in calls for i in c}
+    assert ours <= fetched
+    assert all(len(c) <= 2 for c in calls)
+
+    # Star 3 was asked about and had no row: marked by the loader itself.
+    assert _star(nconn, 3)[1] == "no_counterpart" and _star(nconn, 3)[4] is True
+
+    # Second run: stars 1 and 2 have rows, star 3 is checked -- none of
+    # ours is fetched again (and no load-log key collides).
+    calls.clear()
+    load_dr3_neighbourhood.load_via_tap(nconn, chunk_size=2, limit_chunks=None, fetch=fake_fetch)
+    assert not (ours & {i for c in calls for i in c})
+
+    assign_gaia_dr4_ids.assign(nconn)
+    assert _star(nconn, 1)[1] == "matched"
+    assert _star(nconn, 3)[1] == "no_counterpart"
+
+    # --redo leaves the loader's no_counterpart alone (no rows to redo from).
+    assign_gaia_dr4_ids.assign(nconn, redo=True)
+    assert _star(nconn, 3)[1] == "no_counterpart"
+
+
+def test_filter_file_keeps_only_our_ids():
+    text = io.StringIO(
+        "# %ECSV 1.0\n"
+        "# ---\n"
+        "source_id,dr3_source_id,angular_distance,magnitude_difference,proper_motion_propagation,probable_match\n"
+        "101,11,0.01,0.02,true,true\n"
+        "102,12,1.5,,false,false\n"
+        "103,13,0.02,0.01,true,True\n"
+    )
+    rows = load_dr3_neighbourhood.filter_file(text, np.array([11, 13], dtype=np.int64))
+    assert rows == [(11, 101, 0.01, 0.02, True, True), (13, 103, 0.02, 0.01, True, True)]
+
+
+def test_filter_file_rejects_unexpected_columns():
+    with pytest.raises(ValueError, match="missing column"):
+        load_dr3_neighbourhood.filter_file(io.StringIO("a,b\n1,2\n"), np.array([1], dtype=np.int64))
