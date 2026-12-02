@@ -26,15 +26,43 @@ def test_dr4_option_shown_when_snapshot_has_dr4_ids(client, webapp_module):
 
 
 def test_same_number_finds_different_star_per_release(client):
-    dr3 = client.get(f"/?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}").get_data(as_text=True)
-    assert "TEST STAR TWO" in dr3
-
-    dr4 = client.get(f"/?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}&dr=dr4").get_data(as_text=True)
+    # DR4 is the default release.
+    dr4 = client.get(f"/?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}").get_data(as_text=True)
     assert "TEST STAR ONE" in dr4
     assert f"<dt>Gaia DR3 source_id</dt><dd>{WEBAPP_TEST_STAR_1}</dd>" in dr4
     assert f"<dt>Gaia DR4 source_id</dt><dd>{WEBAPP_TEST_DR4_ID_OF_STAR_1}" in dr4
-    # The option stays on DR4 for the next search.
+    assert dr4.index("Gaia DR4 source_id</dt>") < dr4.index("Gaia DR3 source_id</dt>")
     assert '<option value="dr4" selected>' in dr4
+    assert "No tracked star has Gaia DR4 source_id" not in dr4  # a real DR4 hit, no fallback note
+
+    dr3 = client.get(f"/?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}&dr=dr3").get_data(as_text=True)
+    assert "TEST STAR TWO" in dr3
+    assert '<option value="dr3" selected>' in dr3
+
+
+def test_bare_dr3_id_falls_back_with_a_note(client):
+    # Star 1's DR3 id isn't anyone's DR4 id: found as DR3, and the page says so.
+    body = client.get(f"/?q={WEBAPP_TEST_STAR_1}").get_data(as_text=True)
+    assert "TEST STAR ONE" in body
+    assert (f"No tracked star has Gaia DR4 source_id {WEBAPP_TEST_STAR_1}; showing the star with "
+            f"Gaia DR3 source_id {WEBAPP_TEST_STAR_1} instead.") in body
+
+
+def test_explicit_dr4_designation_does_not_fall_back(client):
+    body = client.get(f"/?q=Gaia+DR4+{WEBAPP_TEST_STAR_1}").get_data(as_text=True)
+    assert f"No tracked star with Gaia DR4 source_id {WEBAPP_TEST_STAR_1}." in body
+    assert "TEST STAR ONE" not in body.split("No tracked star", 1)[1][:200]
+
+
+def test_site_links_name_their_release(client):
+    # Search results built from stars rows link by DR4 id; star 2 has none, so DR3.
+    radial = client.get("/?ra=10.68458&dec=41.26906&radius=1&mode=radius").get_data(as_text=True)
+    assert f'href="?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}&amp;dr=dr4"' in radial
+    # Precomputed tables only carry DR3 ids: their links say dr=dr3.
+    leaderboard = client.get("/leaderboard").get_data(as_text=True)
+    assert "&amp;dr=dr3" in leaderboard and "?q=None" not in leaderboard
+    star_page = client.get(f"/?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}").get_data(as_text=True)
+    assert f'href="?q={WEBAPP_TEST_DR4_ID_OF_STAR_1}&amp;dr=dr4&amp;format=csv"' in star_page
 
 
 def test_designation_names_its_own_release(client):
@@ -46,8 +74,8 @@ def test_designation_names_its_own_release(client):
 
 def test_untracked_dr4_id_skips_the_dr3_position_lookup(client, monkeypatch, webapp_module):
     monkeypatch.setattr(webapp_module, "resolve_gaia_position", _no_gaia_lookup)
-    body = client.get("/?q=123456789012345678&dr=dr4").get_data(as_text=True)
-    assert "No tracked star with Gaia DR4 source_id 123456789012345678." in body
+    body = client.get("/?q=123456789012345678").get_data(as_text=True)
+    assert "No tracked star with Gaia DR4 source_id 123456789012345678 (or Gaia DR3 source_id / HR number)." in body
 
 
 def test_explicit_dr3_designation_is_not_read_as_an_hr_number(client, monkeypatch, webapp_module):
@@ -79,7 +107,8 @@ def test_batch_reads_ids_as_dr4_when_asked(client):
     star1_rows = by_query[str(WEBAPP_TEST_DR4_ID_OF_STAR_1)]
     assert {r["source_id"] for r in star1_rows} == {str(WEBAPP_TEST_STAR_1)}
     assert all(r["status"] == "tracked" for r in star1_rows)
-    assert by_query["123456789012345678"][0]["status"] == "not tracked (Gaia DR4 source_id)"
+    assert by_query["123456789012345678"][0]["status"] == "not tracked (as Gaia DR4 or DR3 id)"
+    assert {r["gaia_dr4_source_id"] for r in star1_rows} == {str(WEBAPP_TEST_DR4_ID_OF_STAR_1)}
 
 
 def test_batch_header_naming_dr4_switches_release(client, monkeypatch, webapp_module):
@@ -104,3 +133,26 @@ def test_batch_mixed_designations(client, monkeypatch, webapp_module):
     got = {r["query"]: r["source_id"] for r in rows}
     assert got[f"Gaia DR4 {WEBAPP_TEST_DR4_ID_OF_STAR_1}"] == str(WEBAPP_TEST_STAR_1)
     assert got[f"Gaia DR3 {WEBAPP_TEST_STAR_2}"] == str(WEBAPP_TEST_STAR_2)
+
+
+def test_batch_defaults_to_dr4_and_falls_back_to_dr3(client):
+    resp = client.post("/batch", data={
+        "names": f"{WEBAPP_TEST_DR4_ID_OF_STAR_1}\n{WEBAPP_TEST_STAR_1}\n",
+        "format": "csv",
+    })
+    rows = {r["query"]: r for r in csv.DictReader(io.StringIO(resp.get_data(as_text=True)))}
+    # DR4 default: star 1 by its DR4 id; star 1's DR3 id isn't a DR4 id, so read as DR3.
+    assert rows[str(WEBAPP_TEST_DR4_ID_OF_STAR_1)]["source_id"] == str(WEBAPP_TEST_STAR_1)
+    assert rows[str(WEBAPP_TEST_DR4_ID_OF_STAR_1)]["status"] == "tracked"
+    assert rows[str(WEBAPP_TEST_STAR_1)]["status"] == "tracked (as Gaia DR3 id)"
+
+
+def test_batch_header_naming_dr3_reads_dr3(client):
+    resp = client.post("/batch", data={
+        "names": f"gaia_dr3_source_id\n{WEBAPP_TEST_STAR_2}\n",
+        "format": "csv",
+    })
+    rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
+    # Star 2's DR3 id is star 1's DR4 id; the header says DR3, so star 2.
+    assert {r["source_id"] for r in rows} == {str(WEBAPP_TEST_STAR_2)}
+    assert rows[0]["status"] == "tracked"
