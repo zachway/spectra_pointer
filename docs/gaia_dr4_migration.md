@@ -172,8 +172,21 @@ WHERE dr4_checked_at IS NOT NULL;
 then `python -m scripts.load_dr3_neighbourhood --source flatiron` (~25 min)
 and `python -m scripts.assign_gaia_dr4_ids --complete`.
 
-**Stars added after 2026-12-02 have no DR4 id yet.** Nothing runs this
-automatically (the weekly sync doesn't). Two ways to catch up:
+**Stars added after 2026-12-02** get their DR4 id in the weekly run
+(`scripts/weekly_sync_export.sh`, before the export):
+`load_dr3_neighbourhood --source flatiron --new-stars`, then
+`assign_gaia_dr4_ids`. It picks the stars with a DR3 id, no neighbourhood
+rows and no decision; maps each DR3 id to its level-12 HEALPix cell
+(`source_id >> 35`) plus the 8 neighbouring cells; downloads only the mirror
+files whose `region=` covers those cells (the region names are nested
+HEALPix cells: a hex base pixel then base-4 child digits, and the 1,788 of
+them tile the sky exactly); and keeps their rows. Stars still without a row
+afterwards are marked `no_counterpart` — only if every file loaded; on a
+download failure they stay pending until the next week. Load-log keys look
+like `new-stars <timestamp> <file path>`. Check the weekly log for
+`Gaia DR4 new-star step exited`.
+
+To run it by hand, or if the weekly step is failing, there are two other ways:
 
 - Gaia archive, small: `python -m scripts.load_dr3_neighbourhood --source
   tap` (logs in with `~/.gaia_credentials`, see below; only stars with no
