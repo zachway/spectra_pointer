@@ -1248,7 +1248,10 @@ PAGE_TEMPLATE = """
       <dt>SIMBAD</dt><dd><a href="{{ simbad_web_url('sim-id', 'Ident=HR+' ~ star.bsc_hr_number) }}" target="_blank" rel="noopener">open</a></dd>
       {% endif %}
       <dt>ESASky</dt><dd><a href="https://sky.esa.int/esasky/?target={{ "%.6f"|format(star.ra) }}%20{{ "%.6f"|format(star.dec) }}&amp;fov=0.2&amp;hips=DSS2+color&amp;cooframe=J2000&amp;sci=true&amp;lang=en" target="_blank" rel="noopener">open</a></dd>
-      <dt>RA, Dec</dt><dd>{{ "%.6f"|format(star.ra) }}, {{ "%.6f"|format(star.dec) }}</dd>
+      <dt>RA, Dec</dt><dd>{{ "%.6f"|format(star.ra) }}, {{ "%.6f"|format(star.dec) }}
+        {%- if star.astrometry_release in ("dr3", "dr4") and star.ref_epoch is not none %}
+        <span class="note">(Gaia {{ star.astrometry_release | upper }}, epoch J{{ "%.1f"|format(star.ref_epoch) }})</span>
+        {%- endif %}</dd>
       <dt>G mag</dt><dd>{{ star.phot_g_mean_mag if star.phot_g_mean_mag is not none else "—" }}</dd>
       <dt>Gaia XP continuous</dt><dd>{{ "yes" if star.has_xp_continuous else "no" }}</dd>
       {% if not resolve_only %}

@@ -350,9 +350,9 @@ def add_bsc_star(conn: psycopg.Connection, hr_number: int, input_name: str | Non
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO stars (source_catalog, bsc_hr_number, ra, dec, ref_epoch, pmra, pmdec,
+            INSERT INTO stars (source_catalog, astrometry_release, bsc_hr_number, ra, dec, ref_epoch, pmra, pmdec,
                                 parallax, input_name, name_aliases)
-            VALUES ('bsc5', %(bsc_hr_number)s, %(ra)s, %(dec)s, %(ref_epoch)s, %(pmra)s,
+            VALUES ('bsc5', 'bsc5', %(bsc_hr_number)s, %(ra)s, %(dec)s, %(ref_epoch)s, %(pmra)s,
                     %(pmdec)s, %(parallax)s, %(input_name)s, %(name_aliases)s)
             ON CONFLICT (bsc_hr_number) DO UPDATE SET
                 ra = EXCLUDED.ra,

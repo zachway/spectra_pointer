@@ -72,11 +72,14 @@ fi
 # Gaia DR4 source_ids for stars added since the last run (see
 # docs/gaia_dr4_migration.md): ESA's DR3->DR4 neighbourhood rows for just
 # those stars, from only the Flatiron mirror files that cover them (no Gaia
-# archive queries), then the same assignment rules as the initial load.
-# A fast no-op when no star is pending. If a file fails to download, the
-# affected stars stay pending and are retried next week.
+# archive queries), then the same assignment rules as the initial load,
+# then those stars' astrometry switches to DR4 from the local DR4 mirror
+# (scripts.switch_stars_to_dr4). A fast no-op when no star is pending. If a
+# file fails to download, the affected stars stay pending and are retried
+# next week.
 python3 -m scripts.load_dr3_neighbourhood --source flatiron --new-stars \
-    && python3 -m scripts.assign_gaia_dr4_ids
+    && python3 -m scripts.assign_gaia_dr4_ids \
+    && python3 -m scripts.switch_stars_to_dr4 --new-stars
 dr4_status=$?
 if [ "$dr4_status" -ne 0 ]; then
     echo "$(date): Gaia DR4 new-star step exited $dr4_status"
