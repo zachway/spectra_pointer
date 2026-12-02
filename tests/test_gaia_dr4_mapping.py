@@ -218,7 +218,8 @@ def _write_parquet(path, rows):
         "CREATE TABLE t (source_id BIGINT, dr3_source_id BIGINT, angular_distance FLOAT, "
         "magnitude_difference FLOAT, proper_motion_propagation BOOLEAN, probable_match BOOLEAN)"
     )
-    con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", rows)
+    if rows:
+        con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", rows)
     con.execute(f"COPY t TO '{path}' (FORMAT parquet)")
     con.close()
 
@@ -311,6 +312,82 @@ def test_mirror_load_filters_dedupes_resumes_and_reports_bad_files(nconn, tmp_pa
     assign_gaia_dr4_ids.assign(nconn)
     assert _star(nconn, 1)[:3] == (DR4_BASE + 1, "matched", 1)
     assert _star(nconn, 2)[:2] == (DR4_BASE + 3, "matched")
+
+
+def test_region_spans_match_real_mirror_files():
+    # Real region names; ids checked on 2026-12-02 against the files that hold them.
+    files = [("m", f"data/region={r}/sector_001/x.parquet")
+             for r in ("000", "0010", "0011", "0012", "0013", "712101", "B333")]
+    spans = load_dr3_neighbourhood.region_spans(files)
+    for dr3_id, region in [(4295806720, "000"), (36028693940092160, "000"), (36028973114873216, "0010"),
+                           (4260968888960218112, "712101"), (6917528993281819008, "B333")]:
+        got = load_dr3_neighbourhood.files_for_cells(spans, np.array([dr3_id >> 35], dtype=np.int64))
+        assert [rel for _, rel in got] == [f"data/region={region}/sector_001/x.parquet"]
+
+
+def test_cells_with_neighbours_adds_the_eight_around():
+    cell = 124010516  # an interior level-12 cell
+    cells = load_dr3_neighbourhood.cells_with_neighbours(np.array([cell << 35], dtype=np.int64))
+    assert cell in cells and len(cells) == 9
+
+
+def _whole_sky_mirror(tmp_path, rows_by_base, bad_md5=()):
+    """12 depth-0 regions (one per HEALPix base pixel); rows_by_base: {base: rows}."""
+    return _build_mirror(
+        tmp_path,
+        {f"data/region={b:X}/sector_001/f.parquet": rows_by_base.get(b, []) for b in range(12)},
+        bad_md5=bad_md5,
+    )
+
+
+class _TrackingMirrorSession(_MirrorSession):
+    fetched: list = []
+
+    def get(self, url, stream=False):
+        if url.endswith(".parquet"):
+            _TrackingMirrorSession.fetched.append(url.split("/MIRROR/", 1)[1])
+        return super().get(url, stream)
+
+
+def test_new_stars_load_only_their_files_and_mark_no_counterpart(nconn, tmp_path, monkeypatch):
+    monkeypatch.setattr(load_dr3_neighbourhood, "DOWNLOAD_RETRIES", 1)
+    _add_stars(nconn, [1, 2, 3])
+    s1, s2, s3 = (TEST_ID_LOW + i for i in (1, 2, 3))
+    base = int(s1 >> 35) // 4 ** 12  # all test ids sit in one base pixel
+    # Star 3 already has a decision: must be left alone.
+    with nconn.cursor() as cur:
+        cur.execute("UPDATE stars SET dr4_match_status = 'matched', dr4_checked_at = now() WHERE gaia_source_id = %s", (s3,))
+    far = (base + 6) % 12
+    mirror = _whole_sky_mirror(tmp_path, {
+        base: [(DR4_BASE + 1, s1, 0.1, 0.0, True, True)],    # star 1's neighbour; star 2 has none
+        far: [(DR4_BASE + 9, s2, 0.1, 0.0, True, True)],      # wrong part of the sky: never fetched
+    })
+    _TrackingMirrorSession.fetched = []
+    factory = lambda: _TrackingMirrorSession(tmp_path)  # noqa: E731
+
+    loaded, failed, marked = load_dr3_neighbourhood.load_new_stars_from_mirror(nconn, mirror, workers=2,
+                                                                               session_factory=factory)
+    assert (loaded, failed, marked) == (1, [], 1)
+    assert f"data/region={far:X}/sector_001/f.parquet" not in _TrackingMirrorSession.fetched
+    assert f"data/region={base:X}/sector_001/f.parquet" in _TrackingMirrorSession.fetched
+    assert _star(nconn, 2)[1] == "no_counterpart"
+    assert _star(nconn, 3)[1] == "matched"
+    assign_gaia_dr4_ids.assign(nconn)
+    assert _star(nconn, 1)[:2] == (DR4_BASE + 1, "matched")
+
+    # Nothing pending now: a no-op.
+    assert load_dr3_neighbourhood.load_new_stars_from_mirror(nconn, mirror, session_factory=factory) == (0, [], 0)
+
+
+def test_new_stars_left_pending_when_a_file_fails(nconn, tmp_path, monkeypatch):
+    monkeypatch.setattr(load_dr3_neighbourhood, "DOWNLOAD_RETRIES", 1)
+    _add_stars(nconn, [2])
+    base = int((TEST_ID_LOW + 2) >> 35) // 4 ** 12
+    mirror = _whole_sky_mirror(tmp_path, {}, bad_md5={f"data/region={base:X}/sector_001/f.parquet"})
+    loaded, failed, marked = load_dr3_neighbourhood.load_new_stars_from_mirror(
+        nconn, mirror, session_factory=lambda: _MirrorSession(tmp_path))
+    assert failed and marked == 0
+    assert _star(nconn, 2)[4] is False  # still pending, retried next week
 
 
 def test_list_mirror_files_parses_md5sum():

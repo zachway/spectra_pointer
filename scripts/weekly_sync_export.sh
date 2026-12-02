@@ -69,8 +69,21 @@ if [ "$gspphot_status" -ne 0 ]; then
     echo "$(date): scripts.backfill_gaia_gspphot exited $gspphot_status"
 fi
 
+# Gaia DR4 source_ids for stars added since the last run (see
+# docs/gaia_dr4_migration.md): ESA's DR3->DR4 neighbourhood rows for just
+# those stars, from only the Flatiron mirror files that cover them (no Gaia
+# archive queries), then the same assignment rules as the initial load.
+# A fast no-op when no star is pending. If a file fails to download, the
+# affected stars stay pending and are retried next week.
+python3 -m scripts.load_dr3_neighbourhood --source flatiron --new-stars \
+    && python3 -m scripts.assign_gaia_dr4_ids
+dr4_status=$?
+if [ "$dr4_status" -ne 0 ]; then
+    echo "$(date): Gaia DR4 new-star step exited $dr4_status"
+fi
+
 python3 -m scripts.export_to_parquet --out-dir ~/public_html/spectra_data
 export_status=$?
 
-echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status gspphot=$gspphot_status export=$export_status) ==="
+echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status gspphot=$gspphot_status dr4=$dr4_status export=$export_status) ==="
 exit "$export_status"

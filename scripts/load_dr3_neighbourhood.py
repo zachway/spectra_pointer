@@ -47,6 +47,7 @@ single 50-job queue, which was full on DR4 release day. --anonymous skips it.
 Usage:
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source flatiron --limit-files 2
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source flatiron
+    DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source flatiron --new-stars   # weekly
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source tap --limit-chunks 1
     DATABASE_URL=... python3 -m scripts.load_dr3_neighbourhood --source files https://cdn.gea.esac.esa.int/Gaia/gdr4/.../*.csv.gz
 """
@@ -379,6 +380,21 @@ def _http_session():
     return _TimeoutSession(timeout=(30, 300))
 
 
+def _per_thread(session_factory):
+    """A callable returning one HTTP session per thread (download workers
+    shouldn't share a requests.Session)."""
+    import threading
+
+    local = threading.local()
+
+    def session():
+        if not hasattr(local, "s"):
+            local.s = session_factory()
+        return local.s
+
+    return session
+
+
 def list_mirror_files(base_url: str, session) -> list[tuple[str, str]]:
     """(md5, path relative to base_url) for each parquet file listed in the
     table's _MD5SUM.txt (the mirror's directories aren't browsable)."""
@@ -447,15 +463,7 @@ def load_from_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_NEIGHBOU
     """Load every not-yet-loaded file from the mirror. Returns (rows
     inserted, paths of files that failed); failed files stay unlogged, so a
     re-run retries them."""
-    import threading
-
-    local = threading.local()
-
-    def session():
-        if not hasattr(local, "s"):
-            local.s = session_factory()
-        return local.s
-
+    session = _per_thread(session_factory)
     files = list_mirror_files(base_url, session())
     with conn.cursor() as cur:
         cur.execute("SELECT chunk_key FROM gaia_dr3_dr4_neighbourhood_load_log")
@@ -466,7 +474,13 @@ def load_from_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_NEIGHBOU
     wanted = pending_dr3_ids(conn, UNCHECKED_IDS_SQL)
     logger.info("%d files listed, %d already loaded, %d to load now; %d unchecked DR3 ids",
                 len(files), len(files) - len([f for f in files if f[1] not in done]), len(todo), len(wanted))
+    return _load_mirror_files(conn, base_url, todo, wanted, workers, session, key_for=lambda rel: rel)
 
+
+def _load_mirror_files(conn, base_url, todo, wanted, workers, session, key_for) -> tuple[int, list[str]]:
+    """Download, MD5-check and filter each (md5, rel) file to `wanted`, and
+    insert each in its own transaction under load-log key key_for(rel).
+    Returns (rows inserted, paths that failed)."""
     tmpdir = tempfile.mkdtemp(prefix="dr3_neighbourhood_")
 
     def work(md5: str, rel: str) -> list[tuple]:
@@ -491,12 +505,92 @@ def load_from_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_NEIGHBOU
                     logger.error("%s failed: %s", rel, e)
                     failed.append(rel)
                     continue
-                loaded += insert_rows(conn, rows, rel, skip_existing=True)
+                loaded += insert_rows(conn, rows, key_for(rel), skip_existing=True)
                 if n % 25 == 0 or n == len(todo):
                     logger.info("%d/%d files, %d rows inserted, %.0fs elapsed", n, len(todo), loaded, time.time() - t0)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
     return loaded, failed
+
+
+# --- new stars only (weekly) --------------------------------------------------
+
+# The mirror's region=<name> directories are nested HEALPix cells: a hex
+# base pixel (0-B) followed by base-4 child digits, at depth 2-6. Checked
+# 2026-12-02: the 1,788 regions tile all 12*4**12 level-12 cells with no gap
+# or overlap. A source_id's bits 35 and up are its level-12 cell.
+HEALPIX_LEVEL = 12
+
+
+def region_spans(files: list[tuple[str, str]]) -> list[tuple[int, int, str, str]]:
+    """(first level-12 cell, end cell (exclusive), md5, rel) per file, sorted."""
+    import re
+
+    spans = []
+    for md5, rel in files:
+        m = re.search(r"region=([0-9A-Fa-f])([0-3]*)/", rel)
+        if not m:
+            raise ValueError(f"unexpected mirror path {rel!r}")
+        idx = int(m.group(1), 16)
+        for ch in m.group(2):
+            idx = idx * 4 + int(ch)
+        depth = len(m.group(2))
+        scale = 4 ** (HEALPIX_LEVEL - depth)
+        spans.append((idx * scale, (idx + 1) * scale, md5, rel))
+    spans.sort()
+    return spans
+
+
+def cells_with_neighbours(dr3_ids: np.ndarray) -> np.ndarray:
+    """Level-12 cells of these DR3 sources plus their 8 neighbours (~52"
+    each), so a DR4 counterpart just across a cell edge is still covered."""
+    from astropy_healpix import HEALPix
+
+    cells = np.asarray(dr3_ids, dtype=np.int64) >> 35
+    hp = HEALPix(nside=2 ** HEALPIX_LEVEL, order="nested")
+    neighbours = hp.neighbours(cells).ravel()
+    return np.unique(np.concatenate([cells, neighbours[neighbours >= 0]]))
+
+
+def files_for_cells(spans, cells: np.ndarray) -> list[tuple[str, str]]:
+    """(md5, rel) of the files whose region holds any of these cells."""
+    starts = np.array([s[0] for s in spans], dtype=np.int64)
+    ends = np.array([s[1] for s in spans], dtype=np.int64)
+    idx = np.searchsorted(starts, cells, side="right") - 1
+    inside = (idx >= 0) & (cells < ends[np.clip(idx, 0, None)])
+    return [(spans[i][2], spans[i][3]) for i in np.unique(idx[inside])]
+
+
+def load_new_stars_from_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_NEIGHBOURHOOD_URL,
+                               workers: int = DEFAULT_WORKERS, session_factory=_http_session) -> tuple[int, list[str], int]:
+    """The weekly step: neighbourhood rows for stars added since the last
+    run (a DR3 id, no rows, no decision), from just the mirror files that
+    can hold them. Returns (rows inserted, failed paths, stars marked
+    no_counterpart). Stars still without rows are marked no_counterpart
+    only if every file loaded -- otherwise they stay pending for next time."""
+    targets = pending_dr3_ids(conn)
+    if len(targets) == 0:
+        logger.info("no new stars without DR4 neighbourhood rows")
+        return 0, [], 0
+    session = _per_thread(session_factory)
+    spans = region_spans(list_mirror_files(base_url, session()))
+    todo = files_for_cells(spans, cells_with_neighbours(targets))
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    logger.info("%d new star(s) -> %d mirror file(s)", len(targets), len(todo))
+    loaded, failed = _load_mirror_files(conn, base_url, todo, targets, workers, session,
+                                        key_for=lambda rel: f"new-stars {stamp} {rel}")
+    marked = 0
+    if not failed:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE stars s SET dr4_match_status = 'no_counterpart', dr4_n_probable = 0, dr4_checked_at = now() "
+                "WHERE s.gaia_source_id = ANY(%s) AND s.dr4_checked_at IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM gaia_dr3_dr4_neighbourhood n WHERE n.dr3_source_id = s.gaia_source_id)",
+                ([int(i) for i in targets],),
+            )
+            marked = cur.rowcount
+    logger.info("new stars: %d rows inserted, %d marked no_counterpart, %d file(s) failed", loaded, marked, len(failed))
+    return loaded, failed, marked
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -507,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="dr3_neighbourhood table directory on the mirror (--source flatiron)")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel downloads (--source flatiron)")
     parser.add_argument("--limit-files", type=int, default=None, help="stop after this many files (--source flatiron)")
+    parser.add_argument("--new-stars", action="store_true",
+                        help="(--source flatiron) only stars with no rows and no DR4 decision yet, from just the "
+                             "files covering them; marks those with no neighbour no_counterpart. The weekly step.")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="DR3 ids per TAP job")
     parser.add_argument("--limit-chunks", type=int, default=None, help="stop after this many TAP jobs")
     parser.add_argument("--anonymous", action="store_true",
@@ -515,7 +612,9 @@ def main(argv: list[str] | None = None) -> int:
 
     failed: list[str] = []
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-        if args.source == "flatiron":
+        if args.source == "flatiron" and args.new_stars:
+            loaded, failed, _ = load_new_stars_from_mirror(conn, args.mirror_url, args.workers)
+        elif args.source == "flatiron":
             loaded, failed = load_from_mirror(conn, args.mirror_url, args.workers, args.limit_files)
         elif args.source == "tap":
             loaded = load_via_tap(conn, args.chunk_size, args.limit_chunks, login=not args.anonymous)
