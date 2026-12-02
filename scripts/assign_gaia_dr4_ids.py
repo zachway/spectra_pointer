@@ -169,7 +169,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="the bulk-file load is complete: a star with no neighbourhood rows has no DR4 counterpart")
     parser.add_argument("--dry-run", action="store_true", help="report the outcome and roll back")
     args = parser.parse_args(argv)
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    # autocommit, so assign()'s transaction() is a real transaction that
+    # commits when it ends (not a savepoint in an implicit outer one).
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         summary = assign(conn, redo=args.redo, complete=args.complete, dry_run=args.dry_run)
     for status, n in summary.items():
         print(f"{status:20s} {n:>12,}")

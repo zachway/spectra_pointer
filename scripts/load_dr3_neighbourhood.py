@@ -112,7 +112,7 @@ def _to_bool(value) -> bool | None:
 
 
 def _to_float(value) -> float | None:
-    if value is None:
+    if value is None or np.ma.is_masked(value):
         return None
     try:
         f = float(value)
@@ -128,7 +128,14 @@ def insert_rows(conn: psycopg.Connection, rows: list[tuple], chunk_key: str, loo
     them with no row at all has no DR4 neighbour, and is marked so on stars
     here -- otherwise it would stay pending and be fetched again on every
     run. (For bulk files that's only knowable once all files are loaded:
-    scripts.assign_gaia_dr4_ids --complete.)"""
+    scripts.assign_gaia_dr4_ids --complete.)
+
+    Needs an autocommit connection: otherwise an earlier statement (e.g.
+    pending_dr3_ids' SELECT) has already opened a transaction, transaction()
+    here becomes a savepoint inside it, and nothing commits until the whole
+    run ends -- which is what happened on the first prod run (2026-12-02)."""
+    if not conn.autocommit:
+        raise ValueError("insert_rows needs an autocommit connection so each chunk commits on its own")
     with conn.transaction():
         with conn.cursor() as cur:
             with cur.copy(f"COPY gaia_dr3_dr4_neighbourhood ({', '.join(INSERT_COLUMNS)}) FROM STDIN") as copy:
@@ -313,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="don't log in to the Gaia archive (anonymous users share one 50-job queue)")
     args = parser.parse_args(argv)
 
-    with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         if args.source == "tap":
             loaded = load_via_tap(conn, args.chunk_size, args.limit_chunks, login=not args.anonymous)
         else:

@@ -24,6 +24,7 @@ def _clear_neighbourhood(conn):
 @pytest.fixture
 def nconn(conn):
     _clear_neighbourhood(conn)
+    conn.autocommit = True  # as the scripts' main() connect
     yield conn
     with conn.cursor() as cur:
         cur.execute(
@@ -158,6 +159,36 @@ def test_tap_load_is_chunked_and_resumable(nconn):
     # --redo leaves the loader's no_counterpart alone (no rows to redo from).
     assign_gaia_dr4_ids.assign(nconn, redo=True)
     assert _star(nconn, 3)[1] == "no_counterpart"
+
+
+def test_each_tap_chunk_is_committed_before_the_next_is_fetched(nconn):
+    # The first prod run (2026-12-02) ran every chunk inside one implicit
+    # transaction: nothing was visible to anyone else, or survived a crash,
+    # until the whole ~9-hour load ended. Check from a second connection.
+    import os
+
+    import psycopg
+
+    _add_stars(nconn, [1, 2])
+    seen_by_other = []
+
+    def fake_fetch(chunk):
+        with psycopg.connect(os.environ.get("DATABASE_URL", "postgresql:///spectra_test")) as other:
+            seen_by_other.append(other.execute(
+                "SELECT count(*) FROM gaia_dr3_dr4_neighbourhood WHERE dr3_source_id = %s", (TEST_ID_LOW + 1,)
+            ).fetchone()[0])
+        return [(int(x), DR4_BASE + 1, 0.01, 0.0, True, True) for x in chunk if int(x) == TEST_ID_LOW + 1]
+
+    ids = load_dr3_neighbourhood.pending_dr3_ids(nconn)
+    first_chunk_size = int(np.searchsorted(ids, TEST_ID_LOW + 1)) + 1  # star 1 ends chunk 1
+    load_dr3_neighbourhood.load_via_tap(nconn, chunk_size=first_chunk_size, limit_chunks=2, fetch=fake_fetch)
+    assert seen_by_other[0] == 0
+    assert len(seen_by_other) == 2 and seen_by_other[1] == 1
+
+
+def test_insert_rows_refuses_a_non_autocommit_connection(conn):
+    with pytest.raises(ValueError, match="autocommit"):
+        load_dr3_neighbourhood.insert_rows(conn, [], "tap:test")
 
 
 def test_filter_file_keeps_only_our_ids():
