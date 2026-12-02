@@ -36,7 +36,7 @@ ALTER TABLE stars
     ADD COLUMN dr4_match_status          TEXT CHECK (dr4_match_status IN (
                                              'matched', 'split', 'merged', 'no_probable_match', 'no_counterpart'
                                          )),
-    ADD COLUMN dr4_angular_distance      REAL,     -- arcsec, as given by ESA
+    ADD COLUMN dr4_angular_distance      REAL,     -- as given by ESA; no unit in the DR4 metadata, mas going by DR3's dr2_neighbourhood and Proxima Cen's 0.32
     ADD COLUMN dr4_magnitude_difference  REAL,     -- G mag, as given by ESA
     ADD COLUMN dr4_n_probable            SMALLINT,
     ADD COLUMN dr4_merged_into_star_id   BIGINT REFERENCES stars(star_id),
