@@ -117,6 +117,7 @@ from astropy.coordinates import SkyCoord
 from astroquery.gaia import Gaia
 
 from ingest.add_star import add_stars_batch
+from ingest.dr4 import Dr3CounterpartLookup, register_dr4_sources
 from sync import matcher
 from sync.base import RawObservation, clean_float
 
@@ -249,6 +250,46 @@ SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag
 FROM gaia_source_lite_mirror
 WHERE {ranges_clause}
 """
+
+# The DR4 counterpart (docs/gaia_dr4_migration.md, step 2): every DR4 source
+# (the full all_source set), with each source's own ref_epoch -- unlike DR3,
+# it isn't one fixed epoch for all sources. Same source_id-range scan: DR4
+# source_ids encode HEALPix the same way.
+GAIA_DR4_MIRROR_QUERY = """
+SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag, ref_epoch
+FROM gaia_dr4_source_mirror
+WHERE {ranges_clause}
+"""
+
+# Regions in the Flatiron DR4 mirror (scripts.load_gaia_dr4_mirror): the DR4
+# pool is only used once all are loaded -- a partial mirror would silently
+# miss candidates in the missing regions.
+DR4_MIRROR_REGIONS = 1788
+
+# DR4 all_source epochs seen: ~2014.7-2019.5. Padding the tracked-star query
+# against both ends covers any star's stored epoch (DR3 2016.0, DR4 per source).
+REF_EPOCH_RANGE = (2014.0, 2020.0)
+
+
+def gaia_release_for_fallback(conn: psycopg.Connection) -> str:
+    """'dr4' once gaia_dr4_source_mirror is fully loaded, else 'dr3'.
+    SHITTY_MATCH_GAIA_RELEASE=dr3|dr4 overrides."""
+    forced = os.environ.get("SHITTY_MATCH_GAIA_RELEASE", "").strip().lower()
+    if forced in ("dr3", "dr4"):
+        return forced
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM gaia_dr4_source_mirror_load_log")
+            loaded = cur.fetchone()[0]
+    except psycopg.Error:
+        conn.rollback()
+        return "dr3"
+    if loaded >= DR4_MIRROR_REGIONS:
+        return "dr4"
+    logger.warning("gaia_dr4_source_mirror has %d of %d regions; positional fallback uses the DR3 mirror",
+                   loaded, DR4_MIRROR_REGIONS)
+    return "dr3"
+
 
 GAIA_LAUNCH_JOB_ATTEMPTS = 5
 GAIA_LAUNCH_JOB_BACKOFF_SECONDS = 15
@@ -400,10 +441,11 @@ def _launch_gaia_job(query: str):
 @dataclass
 class Candidate:
     star_id: int | None       # None if not yet tracked in `stars`
-    gaia_source_id: int | None
+    gaia_source_id: int | None  # DR3 id; for an untracked DR4-pool source, its DR4 id (see gaia_release)
     source_catalog: str       # 'bsc5' | 'gaia' | 'gaia_untracked'
     separation_arcsec: float
     phot_g_mean_mag: float | None
+    gaia_dr4_source_id: int | None = None
 
 
 def faintness_ceiling_mag(archive_code: str) -> float:
@@ -495,7 +537,7 @@ def _load_tracked_candidates(conn: psycopg.Connection, target_ra: list[float], t
         cur.execute(
             """
             SELECT DISTINCT s.star_id, s.gaia_source_id, s.source_catalog, s.ra, s.dec,
-                   s.ref_epoch, s.pmra, s.pmdec, s.phot_g_mean_mag
+                   s.ref_epoch, s.pmra, s.pmdec, s.phot_g_mean_mag, s.gaia_dr4_source_id
             FROM stars s, unnest(%(target_ra)s::float8[], %(target_dec)s::float8[]) AS t(ra, dec)
             WHERE q3c_join(t.ra, t.dec, s.ra, s.dec, %(radius_deg)s)
             """,
@@ -504,7 +546,7 @@ def _load_tracked_candidates(conn: psycopg.Connection, target_ra: list[float], t
         return cur.fetchall()
 
 
-def _gaia_healpix_pool(pixels: list[int]) -> list[tuple]:
+def _gaia_healpix_pool(pixels: list[int], release: str = "dr3") -> list[tuple]:
     """Every Gaia source in the given set of HEALPix pixels, via a plain
     source_id range scan (see module docstring) against the local
     gaia_source_lite_mirror table -- raw 2016.0-epoch astrometry, not yet
@@ -519,13 +561,19 @@ def _gaia_healpix_pool(pixels: list[int]) -> list[tuple]:
         f"source_id BETWEEN {lo} AND {hi}"
         for lo, hi in (_healpix_source_id_range(p) for p in pixels)
     )
-    query = GAIA_SOURCE_LITE_MIRROR_QUERY.format(ranges_clause=ranges_clause)
+    if release == "dr4":
+        query = GAIA_DR4_MIRROR_QUERY.format(ranges_clause=ranges_clause)
+    else:
+        query = GAIA_SOURCE_LITE_MIRROR_QUERY.format(ranges_clause=ranges_clause)
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         with conn.cursor() as cur:
             cur.execute(query)
+            # (source_id, ra, dec, pmra, pmdec, mag, ref_epoch): DR3's epoch is
+            # the fixed GAIA_DR3_REF_EPOCH, DR4's is per source.
             return [
-                (int(source_id), float(ra), float(dec), clean_float(pmra), clean_float(pmdec), clean_float(mag))
-                for source_id, ra, dec, pmra, pmdec, mag in cur.fetchall()
+                (int(row[0]), float(row[1]), float(row[2]), clean_float(row[3]), clean_float(row[4]),
+                 clean_float(row[5]), float(row[6]) if release == "dr4" else matcher.GAIA_DR3_REF_EPOCH)
+                for row in cur.fetchall()
             ]
 
 
@@ -544,7 +592,8 @@ def _search_around(targets: SkyCoord, propagated: SkyCoord, ids: list, radius_ar
     return out
 
 
-def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[str, RawObservation]], pool: list[tuple]) -> dict:
+def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[str, RawObservation]], pool: list[tuple],
+                  release: str = "dr3", dr4_lookup=None) -> dict:
     """The local (DB + matching) work for one already-fetched HEALPix cell --
     split out from the Gaia fetch (_gaia_healpix_pool) so the fetch
     (network-bound, minutes) and this (DB + vectorized matching, fast) can be
@@ -565,7 +614,7 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
     # dropped. Padded once per cell, using the widest epoch gap among the
     # cell's own records, rather than per epoch bucket, to keep this at one
     # query per cell instead of one per distinct epoch.
-    max_years = max(abs(jyear - matcher.GAIA_DR3_REF_EPOCH) for jyear in obs_jyears)
+    max_years = max(max(abs(jyear - e) for e in REF_EPOCH_RANGE) for jyear in obs_jyears)
     tracked_radius_deg = (SHITTY_MATCH_RADIUS_ARCSEC + matcher.MAX_PM_ARCSEC_PER_YEAR * max_years) / 3600.0
 
     tracked_rows = _load_tracked_candidates(
@@ -574,8 +623,8 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
     star_positions = {row[0]: row for row in tracked_rows}  # star_id -> full row
 
     live_astrometry = {
-        source_id: (ra, dec, matcher.GAIA_DR3_REF_EPOCH, pmra, pmdec, mag)
-        for source_id, ra, dec, pmra, pmdec, mag in pool
+        row[0]: (row[1], row[2], row[6] if len(row) > 6 else matcher.GAIA_DR3_REF_EPOCH, row[3], row[4], row[5])
+        for row in pool
     }
 
     # Grouped by observation epoch, same reasoning as matcher.match_records:
@@ -658,16 +707,21 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                     tracked_untagged = []
                     for star_id, sep in tracked_hits.get(pos, []):
                         row = star_positions[star_id]
-                        _, gaia_source_id, source_catalog, _ra, _dec, _ref_epoch, _pmra, _pmdec, phot_g_mean_mag = row
+                        gaia_source_id, source_catalog, phot_g_mean_mag = row[1], row[2], row[8]
+                        dr4_id = row[9] if len(row) > 9 else None
                         cand = Candidate(
                             star_id=star_id,
                             gaia_source_id=gaia_source_id,
                             source_catalog=source_catalog,
                             separation_arcsec=sep,
                             phot_g_mean_mag=phot_g_mean_mag,
+                            gaia_dr4_source_id=dr4_id,
                         )
-                        if gaia_source_id is not None:
-                            by_gaia_id[gaia_source_id] = cand
+                        # Keyed by the pool's release, so a pool source that is
+                        # an already-tracked star collapses into that star.
+                        pool_key = dr4_id if release == "dr4" else gaia_source_id
+                        if pool_key is not None:
+                            by_gaia_id[pool_key] = cand
                         else:
                             tracked_untagged.append(cand)
 
@@ -680,10 +734,11 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                         _ra, _dec, _ref_epoch, _pmra, _pmdec, phot_g_mean_mag = live_astrometry[gaia_source_id]
                         by_gaia_id[gaia_source_id] = Candidate(
                             star_id=None,
-                            gaia_source_id=gaia_source_id,
+                            gaia_source_id=None if release == "dr4" else gaia_source_id,
                             source_catalog="gaia_untracked",
                             separation_arcsec=sep,
                             phot_g_mean_mag=phot_g_mean_mag,
+                            gaia_dr4_source_id=gaia_source_id if release == "dr4" else None,
                         )
 
                     candidates = tracked_untagged + list(by_gaia_id.values())
@@ -723,10 +778,24 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                         # weekly_sync_export.sh) fills those in afterward from a
                         # live Gaia query, batched across every pending star at
                         # once rather than one-by-one here.
-                        add_stars_batch(conn, [winner.gaia_source_id], offline=True)
-                        with conn.cursor() as lookup_cur:
-                            lookup_cur.execute("SELECT star_id FROM stars WHERE gaia_source_id = %s", (winner.gaia_source_id,))
-                            star_id = lookup_cur.fetchone()[0]
+                        if release == "dr4":
+                            # A DR4 source: an existing star if it's the DR4
+                            # counterpart of one, else registered through its
+                            # DR3 counterpart, else as a DR4-only star -- see
+                            # ingest/dr4.py.
+                            star_id = register_dr4_sources(conn, [winner.gaia_dr4_source_id], dr4_lookup).get(
+                                winner.gaia_dr4_source_id
+                            )
+                            if star_id is None:
+                                pending_rows.append(matcher.upsert_holding_row(
+                                    archive_code, r, None, "shitty_positional_match", "needs_review", None))
+                                counts["no_confident_candidate"] += 1
+                                continue
+                        else:
+                            add_stars_batch(conn, [winner.gaia_source_id], offline=True)
+                            with conn.cursor() as lookup_cur:
+                                lookup_cur.execute("SELECT star_id FROM stars WHERE gaia_source_id = %s", (winner.gaia_source_id,))
+                                star_id = lookup_cur.fetchone()[0]
 
                     pending_rows.append(matcher.upsert_holding_row(archive_code, r, star_id, "shitty_positional_match", "needs_review", float(winner.separation_arcsec)))
                     counts["shitty_matched"] += 1
@@ -767,6 +836,10 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
     if not entries:
         return counts
 
+    release = gaia_release_for_fallback(conn)
+    dr4_lookup = Dr3CounterpartLookup() if release == "dr4" else None
+    logger.info("positional fallback: Gaia %s candidate pool", release.upper())
+
     by_cell: dict[int, list[int]] = defaultdict(list)
     for i, (_, r) in enumerate(entries):
         by_cell[_healpix_cell(r.ra, r.dec)].append(i)
@@ -782,7 +855,9 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
             if item is None:
                 return
             cell, idxs = item
-            fut = executor.submit(_gaia_healpix_pool, _healpix_cell_and_ring(cell))
+            pixels = _healpix_cell_and_ring(cell)
+            fut = (executor.submit(_gaia_healpix_pool, pixels, "dr4") if release == "dr4"
+                   else executor.submit(_gaia_healpix_pool, pixels))
             in_flight[fut] = (cell, idxs)
 
         for _ in range(GAIA_FETCH_CONCURRENCY):
@@ -796,7 +871,7 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
                 submit_next()  # keep the pipeline full as soon as a slot frees up
 
                 cell_entries = [entries[i] for i in idxs]
-                cell_counts = _process_cell(conn, cell, cell_entries, pool)
+                cell_counts = _process_cell(conn, cell, cell_entries, pool, release, dr4_lookup)
                 for key, value in cell_counts.items():
                     counts[key] = counts.get(key, 0) + value
 
