@@ -46,6 +46,11 @@ CREATE TABLE stars (
     logg_gspphot        REAL,                        -- log10(cm/s^2)
     mh_gspphot          REAL,                        -- [M/H], dex
     gspphot_checked_at  TIMESTAMPTZ,
+    -- Set by scripts.backfill_gaia_from_flatiron once DR3 parallax/BP/RP/
+    -- has_rvs/has_xp_continuous have been looked up for this star (found or
+    -- not), so stars Gaia has no BP/RP for aren't re-fetched every week.
+    -- See db/migrations/0020_dr3_extras_checked_at.sql.
+    dr3_extras_checked_at TIMESTAMPTZ,
     -- What the caller actually searched for, when ingestion went through name
     -- resolution (SIMBAD) rather than a known source_id. NULL if added directly.
     input_name          TEXT,

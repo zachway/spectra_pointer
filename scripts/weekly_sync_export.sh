@@ -46,27 +46,20 @@ if [ "$sync_status" -ne 0 ]; then
 fi
 
 # Fills in parallax/phot_bp_mean_mag/phot_rp_mean_mag/has_gaia_rvs/
-# has_xp_continuous for any star the run above just added via the
-# automatic offline fallback (a Gaia TAP timeout mid-sync -- see
-# sync.main.sync_archive and ingest.add_star.AddStarsResult.gaia_degraded).
-# Runs even if sync.main above failed for some archives: this only touches
-# stars already in the table, independent of which archives succeeded, and
-# is a no-op (fast) if nothing needs it. Before the export below, so a
-# star backfilled this run shows up complete in this week's snapshot
-# instead of a week late.
-python3 -m scripts.backfill_gaia_astrometry
+# has_xp_continuous and GSP-Phot Teff/logg/[M/H] for stars added since the
+# last run (the offline insert path leaves the former blank; nothing else
+# writes the latter), from the Flatiron Institute's DR3 mirror -- one HTTP
+# range read per needed column per file, only files holding pending stars,
+# no Gaia archive queries. Replaced the two Gaia TAP scripts
+# (backfill_gaia_astrometry, backfill_gaia_gspphot) on 2026-12-07, after the
+# Gaia archive rejected the 2026-12-05 run ("maximum number of synchronous
+# queued jobs (150) reached"). Runs even if sync.main above failed for some
+# archives (it only touches stars already in the table) and before the
+# export, so a star backfilled this run shows up complete this week.
+python3 -m scripts.backfill_gaia_from_flatiron
 backfill_status=$?
 if [ "$backfill_status" -ne 0 ]; then
-    echo "$(date): scripts.backfill_gaia_astrometry exited $backfill_status"
-fi
-
-# Gaia GSP-Phot Teff/logg/[M/H] for stars added since the last run -- this
-# script is those columns' only writer (ingest.add_star doesn't set them),
-# and like the backfill above it's a fast no-op when nothing is pending.
-python3 -m scripts.backfill_gaia_gspphot
-gspphot_status=$?
-if [ "$gspphot_status" -ne 0 ]; then
-    echo "$(date): scripts.backfill_gaia_gspphot exited $gspphot_status"
+    echo "$(date): scripts.backfill_gaia_from_flatiron exited $backfill_status"
 fi
 
 # Gaia DR4 source_ids for stars added since the last run (see
@@ -88,5 +81,5 @@ fi
 python3 -m scripts.export_to_parquet --out-dir ~/public_html/spectra_data
 export_status=$?
 
-echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status gspphot=$gspphot_status dr4=$dr4_status export=$export_status) ==="
+echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status dr4=$dr4_status export=$export_status) ==="
 exit "$export_status"

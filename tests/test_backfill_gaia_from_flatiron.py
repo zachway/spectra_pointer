@@ -100,12 +100,32 @@ def test_backfill_fills_pending_stars_from_file_data_and_is_a_noop_on_rerun(conn
         assert _row(conn, DONE_ID)[:4] == (4321.0, None, None, True)
         assert _row(conn, DONE_ID)[5] == 7.5
 
-        # GSP-Phot is done for all three; only astrometry is still looked
-        # for, for the stars whose BP and RP stayed blank.
+        # Everything looked up is stamped -- including the stars whose BP and
+        # RP stayed blank (migration 0020) -- so a rerun fetches nothing.
         calls.clear()
         again = flatiron.backfill(conn, FILES, workers=1, fetch=fake_fetch, executor=executor)
         assert again["gspphot_checked"] == 0
-        assert [columns for _, columns in calls] == [flatiron.ASTROMETRY_COLUMNS]
+        assert calls == []
+
+
+def test_stars_on_dr4_astrometry_are_not_given_dr3_values(conn):
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO stars (gaia_source_id, ra, dec, astrometry_release, gspphot_checked_at) "
+            "VALUES (%s, 10.0, 20.0, 'dr4', now())",
+            (FULL_ID,),
+        )
+    conn.commit()
+    calls = []
+
+    def fake_fetch(name, columns):
+        calls.append((name, columns))
+        return _file_data()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        flatiron.backfill(conn, FILES, workers=1, fetch=fake_fetch, executor=executor)
+    assert calls == []
+    assert _row(conn, FULL_ID)[5] is None  # no DR3 BP written onto a DR4 star
 
 
 def test_a_file_that_cannot_be_fetched_leaves_its_stars_pending(conn):
