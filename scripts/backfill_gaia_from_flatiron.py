@@ -24,11 +24,12 @@ interrupted run just leaves the remaining stars pending; re-running resumes.
 A file that can't be fetched after retries is logged and skipped, and the
 script then exits non-zero.
 
-This is the bulk tool, meant to be run by hand (detached) after a large
-load. The two TAP scripts stay in scripts/weekly_sync_export.sh for the
-handful of stars a normal week adds. Note the astrometry half re-selects
-stars whose BP and RP are genuinely absent in Gaia on every run, same as
-scripts.backfill_gaia_astrometry.
+Since 2026-12-07 this is also the weekly step in scripts/weekly_sync_export.sh,
+replacing the two Gaia TAP scripts (the Gaia archive was rejecting jobs
+after the DR4 release: "maximum number of synchronous queued jobs"). The
+astrometry half stamps dr3_extras_checked_at on every star it looks up, so a
+star whose BP and RP are genuinely absent in Gaia is looked up once, not
+every run; and it skips stars already switched to DR4 astrometry.
 
 Usage:
     DATABASE_URL=postgresql:///spectra_local python3 -m scripts.backfill_gaia_from_flatiron
@@ -168,6 +169,11 @@ def apply_file(
                     (data["has_xp_continuous"][idx] == 1).tolist(),
                 ),
             )
+            # Every star looked up here is done, found in the file or not.
+            cur.execute(
+                "UPDATE stars SET dr3_extras_checked_at = now() WHERE gaia_source_id = ANY(%s)",
+                (astro_ids.tolist(),),
+            )
     conn.commit()
     return len(gsp_ids), astro_done
 
@@ -199,7 +205,15 @@ def backfill(
     gsp_pending = _pending_ids(conn, "gspphot_checked_at IS NULL")
     # Same test scripts.backfill_gaia_astrometry uses -- see its comment on
     # why BP and RP both NULL, not the boolean flags, marks a pending row.
-    astro_pending = _pending_ids(conn, "phot_bp_mean_mag IS NULL AND phot_rp_mean_mag IS NULL")
+    # Not yet looked up (dr3_extras_checked_at, migration 0020: a star Gaia
+    # has no BP/RP for would otherwise match every run), and still on DR3
+    # astrometry -- a star switched to DR4 (scripts.switch_stars_to_dr4)
+    # takes these columns from DR4, so DR3 values must not overwrite them.
+    astro_pending = _pending_ids(
+        conn,
+        "phot_bp_mean_mag IS NULL AND phot_rp_mean_mag IS NULL AND dr3_extras_checked_at IS NULL "
+        "AND astrometry_release = 'dr3'",
+    )
     logger.info("%d stars pending GSP-Phot, %d pending astrometry", len(gsp_pending), len(astro_pending))
 
     todo = []
