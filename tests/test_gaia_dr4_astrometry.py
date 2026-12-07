@@ -125,8 +125,8 @@ def test_new_stars_mode_leaves_other_staged_stars_alone(aconn):
     switch_stars_to_dr4.switch(aconn)  # star 1 switched; star 3 not staged
     aconn.execute("UPDATE stars SET astrometry_release = 'dr3', ra = 10.0 WHERE gaia_source_id = %s",
                   (TEST_ID_LOW + 1,))  # pretend star 1 is a staged-but-unswitched star
-    aconn.execute("UPDATE stars SET astrometry_release = 'dr4' WHERE gaia_source_id = %s",
-                  (TEST_ID_LOW + 3,))  # some star is on DR4, so the mode is active
+    aconn.execute("UPDATE stars SET astrometry_release = 'dr4', dr3_ra = ra WHERE gaia_source_id = %s",
+                  (TEST_ID_LOW + 3,))  # some star was switched from DR3, so the mode is active
     assert switch_stars_to_dr4.switch(aconn, new_stars=True) == 0  # star 1 had its row already: not "new"
     assert _get(aconn, 1)[0] == "dr3"
 
@@ -187,3 +187,26 @@ def test_load_mirror_loads_regions_extracts_our_stars_and_resumes(aconn, tmp_pat
 def test_load_region_refuses_non_autocommit(conn, tmp_path):
     with pytest.raises(ValueError, match="autocommit"):
         load_gaia_dr4_mirror.load_region(conn, REGION, str(tmp_path / "x.csv"))
+
+
+def test_dr4_only_stars_neither_open_the_weekly_gate_nor_get_undone(aconn):
+    aconn.execute(
+        "INSERT INTO stars (source_catalog, gaia_dr4_source_id, ra, dec, ref_epoch, astrometry_release, "
+        "dr4_match_status, dr4_checked_at) VALUES ('gaia', %s, 1.0, 2.0, 2017.5, 'dr4', 'dr4_only', now())",
+        (R_LO + 7,),
+    )
+    _add_star(aconn, 2, dr4_off=2)
+    aconn.execute(
+        "INSERT INTO gaia_dr4_source_mirror VALUES (%s, 11.0, 21.0, 2017.5, 1.0, 1.0, 1.0, 9.0, 9.5, 8.5, true)",
+        (R_LO + 2,),
+    )
+    try:
+        # A DR4-only star is on DR4 but wasn't switched: the bulk switch hasn't run.
+        assert switch_stars_to_dr4.switch(aconn, new_stars=True) == 0
+        # --undo leaves it alone (it has no DR3 values to restore).
+        switch_stars_to_dr4.undo(aconn)
+        row = aconn.execute("SELECT astrometry_release, ra FROM stars WHERE gaia_dr4_source_id = %s",
+                            (R_LO + 7,)).fetchone()
+        assert row == ("dr4", 1.0)
+    finally:
+        aconn.execute("DELETE FROM stars WHERE gaia_source_id IS NULL AND gaia_dr4_source_id = %s", (R_LO + 7,))

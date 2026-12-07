@@ -10,9 +10,34 @@ import io
 
 from conftest import (
     WEBAPP_TEST_DR4_ID_OF_STAR_1,
+    WEBAPP_TEST_DR4_ONLY_ID,
     WEBAPP_TEST_STAR_1,
     WEBAPP_TEST_STAR_2,
 )
+
+
+def test_dr4_only_star_is_searchable_and_shown(client):
+    body = client.get(f"/?q={WEBAPP_TEST_DR4_ONLY_ID}").get_data(as_text=True)
+    assert f"<dt>Gaia DR4 source_id</dt><dd>{WEBAPP_TEST_DR4_ONLY_ID}" in body
+    assert "new in Gaia DR4" in body
+    assert "<dt>Total spectra</dt><dd>1</dd>" in body
+    # Radial search results link to it by its DR4 id.
+    radial = client.get("/?ra=150.0&dec=-30.0&radius=1&mode=radius").get_data(as_text=True)
+    assert f'href="?q={WEBAPP_TEST_DR4_ONLY_ID}&amp;dr=dr4"' in radial
+
+
+def test_batch_finds_dr4_only_star(client):
+    resp = client.post("/batch", data={"names": f"{WEBAPP_TEST_DR4_ONLY_ID}\n", "format": "csv"})
+    rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
+    assert rows[0]["status"] == "tracked (Gaia DR4 only)"
+    assert rows[0]["source_id"] == "" and rows[0]["gaia_dr4_source_id"] == str(WEBAPP_TEST_DR4_ONLY_ID)
+    assert rows[0]["archive"] == "Webapp Test Archive D"
+
+
+def test_precomputed_tables_link_dr4_only_star_by_dr4_id(client):
+    assert "q=None" not in client.get("/leaderboard").get_data(as_text=True)
+    sky = client.get("/sky").get_data(as_text=True)
+    assert f"q={WEBAPP_TEST_DR4_ONLY_ID}\\u0026dr=dr4" in sky or f"q={WEBAPP_TEST_DR4_ONLY_ID}&dr=dr4" in sky
 
 
 def _no_gaia_lookup(*args, **kwargs):

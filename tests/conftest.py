@@ -89,7 +89,13 @@ WEBAPP_TEST_ARCHIVE_CODE_B = "webapp_test_b"
 # star1 is in A+B and star3 in B+C -- no star in all three, two stars in
 # "any two or more".
 WEBAPP_TEST_ARCHIVE_CODE_C = "webapp_test_c"
-WEBAPP_TEST_ARCHIVE_CODES = [WEBAPP_TEST_ARCHIVE_CODE, WEBAPP_TEST_ARCHIVE_CODE_B, WEBAPP_TEST_ARCHIVE_CODE_C]
+# Fourth, holding only the DR4-only star (no DR3 id), so the other route
+# tests' per-archive and overlap counts are unaffected by it.
+WEBAPP_TEST_ARCHIVE_CODE_D = "webapp_test_d"
+WEBAPP_TEST_ARCHIVE_CODES = [WEBAPP_TEST_ARCHIVE_CODE, WEBAPP_TEST_ARCHIVE_CODE_B, WEBAPP_TEST_ARCHIVE_CODE_C,
+                             WEBAPP_TEST_ARCHIVE_CODE_D]
+# A star tracked by its Gaia DR4 id alone (dr4_match_status 'dr4_only').
+WEBAPP_TEST_DR4_ONLY_ID = WEBAPP_TEST_ID_LOW + 500
 
 
 @pytest.fixture(scope="session")
@@ -127,6 +133,14 @@ def spectra_data_dir(tmp_path_factory):
         )
         cur.execute(
             "DELETE FROM stars WHERE gaia_source_id BETWEEN %s AND %s", (WEBAPP_TEST_ID_LOW, WEBAPP_TEST_ID_HIGH)
+        )
+        cur.execute(
+            "DELETE FROM stars WHERE gaia_source_id IS NULL AND gaia_dr4_source_id = %s", (WEBAPP_TEST_DR4_ONLY_ID,)
+        )
+        cur.execute(
+            "INSERT INTO archives (archive_code, display_name, access_mechanism) "
+            "VALUES (%s, 'Webapp Test Archive D', 'rest_json') ON CONFLICT DO NOTHING",
+            (WEBAPP_TEST_ARCHIVE_CODE_D,),
         )
         cur.execute(
             "INSERT INTO stars (gaia_source_id, ra, dec, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag, "
@@ -189,6 +203,21 @@ def spectra_data_dir(tmp_path_factory):
             " 'manual', 'matched', 'reduced')",
             (star3_id, WEBAPP_TEST_ARCHIVE_CODE_C),
         )
+        cur.execute(
+            "INSERT INTO stars (source_catalog, gaia_dr4_source_id, ra, dec, ref_epoch, phot_g_mean_mag, "
+            "astrometry_release, dr4_match_status, dr4_checked_at) "
+            "VALUES ('gaia', %s, 150.0, -30.0, 2017.5, 19.5, 'dr4', 'dr4_only', now()) RETURNING star_id",
+            (WEBAPP_TEST_DR4_ONLY_ID,),
+        )
+        dr4_only_star_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO spectroscopy_holdings "
+            "(star_id, archive_code, archive_obs_id, archive_url, instrument, obs_date, "
+            " match_method, match_status, reduction_status) VALUES "
+            "(%s, %s, 'test-d-obs-1', 'https://example.invalid/d/1', 'FOURTHSPEC', '2025-01-01', "
+            " 'shitty_positional_match', 'needs_review', 'reduced')",
+            (dr4_only_star_id, WEBAPP_TEST_ARCHIVE_CODE_D),
+        )
     connection.commit()
 
     try:
@@ -215,6 +244,9 @@ def spectra_data_dir(tmp_path_factory):
             cur.execute(
                 "DELETE FROM stars WHERE gaia_source_id BETWEEN %s AND %s",
                 (WEBAPP_TEST_ID_LOW, WEBAPP_TEST_ID_HIGH),
+            )
+            cur.execute(
+                "DELETE FROM stars WHERE gaia_source_id IS NULL AND gaia_dr4_source_id = %s", (WEBAPP_TEST_DR4_ONLY_ID,)
             )
             cur.execute("DELETE FROM archives WHERE archive_code = ANY(%s)", (WEBAPP_TEST_ARCHIVE_CODES,))
         connection.commit()

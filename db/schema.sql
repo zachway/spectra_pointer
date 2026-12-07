@@ -67,8 +67,10 @@ CREATE TABLE stars (
     -- for what each dr4_match_status means). NULL dr4_checked_at = not
     -- assigned yet. Only the DR3 gaia_source_id is used for matching.
     gaia_dr4_source_id        BIGINT,
-    dr4_match_status          TEXT CHECK (dr4_match_status IN (
-                                  'matched', 'split', 'merged', 'no_probable_match', 'no_counterpart'
+    -- 'dr4_only': a star with no DR3 counterpart, tracked by its DR4 id alone
+    -- (gaia_source_id NULL) -- see db/migrations/0021_dr4_only_stars.sql.
+    dr4_match_status          TEXT CONSTRAINT stars_dr4_match_status_check CHECK (dr4_match_status IN (
+                                  'matched', 'split', 'merged', 'no_probable_match', 'no_counterpart', 'dr4_only'
                               )),
     dr4_angular_distance      REAL,     -- as given by ESA; no unit in the DR4 metadata, mas going by DR3's dr2_neighbourhood and Proxima Cen's 0.32
     dr4_magnitude_difference  REAL,     -- G mag, as given by ESA
@@ -90,8 +92,11 @@ CREATE TABLE stars (
     dr3_phot_bp_mean_mag      REAL,
     dr3_phot_rp_mean_mag      REAL,
 
-    CHECK (
-        (source_catalog = 'gaia' AND gaia_source_id IS NOT NULL AND bsc_hr_number IS NULL)
+    -- A 'gaia' star has a DR3 id, a DR4 id, or both (DR4-only stars since
+    -- migration 0021).
+    CONSTRAINT source_catalog_id_consistency CHECK (
+        (source_catalog = 'gaia' AND bsc_hr_number IS NULL
+            AND (gaia_source_id IS NOT NULL OR gaia_dr4_source_id IS NOT NULL))
         OR
         (source_catalog = 'bsc5' AND bsc_hr_number IS NOT NULL AND gaia_source_id IS NULL)
     )
