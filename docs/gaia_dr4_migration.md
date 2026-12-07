@@ -327,6 +327,31 @@ it works against snapshots exported before this change.
 set), and the weekly `--new-stars` gate looks for a switched star, not just
 any `dr4` star -- DR4-only stars are `dr4` from the start.
 
+## Step 2, part 3: the positional fallback on DR4
+
+`sync/positional_fallback.py` (shitty_positional_match) draws its candidate
+pool from `gaia_dr4_source_mirror` once that mirror is complete (all 1,788
+regions in its load log; `gaia_release_for_fallback`), otherwise from the
+DR3 mirror as before, with a warning. `SHITTY_MATCH_GAIA_RELEASE=dr3|dr4`
+overrides. With the DR4 pool:
+
+- each pool source is propagated from its own `ref_epoch` (DR4 epochs vary
+  per source, ~2014.7–2019.5); the tracked-star query is padded for that
+  range;
+- a pool source whose DR4 id is an already-tracked star's
+  `gaia_dr4_source_id` collapses into that star (one candidate, not two);
+- an untracked winner goes through `ingest.dr4.register_dr4_sources`: DR3
+  counterpart first (registered by DR3 id, DR4 id attached), DR4-only star
+  only if there is none. If it can't be registered, the record stays
+  unmatched (`needs_review`, no star).
+
+The pool's DR4 sources only collapse into tracked stars that have a DR4 id;
+the ~108k tracked stars without one (`no_probable_match`, `no_counterpart`)
+can still meet their DR4 counterpart as a separate, untracked candidate —
+in which case the brightness rules usually call it ambiguous rather than
+pick one. Accepted: same "tolerable imprecision" as the rest of this
+fallback.
+
 ## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check
