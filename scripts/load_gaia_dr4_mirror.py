@@ -82,7 +82,16 @@ def regions_to_files(base_url: str, session) -> dict[str, tuple[list[str], list[
     return out
 
 
-def _duckdb_per_thread():
+# Per DuckDB connection (one per worker thread). DuckDB's default memory
+# limit is 80% of the machine's RAM *per connection*: the first full run
+# (2026-12-02) had 4 workers grow to 24.5 GB on morgan's 31 GB and was
+# OOM-killed after 557 of 1,788 regions. Capped, a big region's sort
+# spills to temp_dir instead.
+DUCKDB_MEMORY_LIMIT = "2GB"
+DUCKDB_THREADS = 2
+
+
+def _duckdb_per_thread(temp_dir: str):
     import duckdb
 
     local = threading.local()
@@ -92,6 +101,10 @@ def _duckdb_per_thread():
             c = duckdb.connect()
             c.execute("INSTALL httpfs")
             c.execute("LOAD httpfs")
+            c.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
+            c.execute(f"SET threads = {DUCKDB_THREADS}")
+            c.execute(f"SET temp_directory = '{temp_dir}'")
+            c.execute("SET preserve_insertion_order = false")
             local.con = c
         return local.con
 
@@ -152,8 +165,8 @@ def load_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_ALL_SOURCE_UR
         todo = todo[:limit_regions]
     logger.info("%d regions listed, %d loaded, %d to load now", len(files_by_region), len(done), len(todo))
 
-    duck = _duckdb_per_thread()
     tmpdir = tempfile.mkdtemp(prefix="gaia_dr4_mirror_")
+    duck = _duckdb_per_thread(os.path.join(tmpdir, "duckdb_spill"))
 
     def work(region: str) -> str:
         out = os.path.join(tmpdir, f"{region}.csv")
