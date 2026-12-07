@@ -202,8 +202,9 @@ def _export_instrument_healpix(con: duckdb.DuckDBPyConnection, path: str) -> Non
 SKY_SAMPLE_SIZE = 30000
 
 SKY_SAMPLE_QUERY = f"""
-    SELECT gaia_source_id, ra, dec, phot_g_mean_mag,
-           COALESCE(name_aliases[1], input_name, CAST(gaia_source_id AS VARCHAR)) AS known_as
+    SELECT gaia_source_id, gaia_dr4_source_id, ra, dec, phot_g_mean_mag,
+           COALESCE(name_aliases[1], input_name, CAST(gaia_source_id AS VARCHAR),
+                    'Gaia DR4 ' || CAST(gaia_dr4_source_id AS VARCHAR)) AS known_as
     FROM pg.stars
     WHERE ra IS NOT NULL AND dec IS NOT NULL AND phot_g_mean_mag IS NOT NULL
     USING SAMPLE {SKY_SAMPLE_SIZE}
@@ -248,12 +249,13 @@ STAR_NAME_INDEX_QUERY = f"""
 SELECT DISTINCT
     {STAR_NAME_INDEX_NORMALIZE_SQL.format(col="name")} AS normalized_name,
     gaia_source_id,
-    bsc_hr_number
+    bsc_hr_number,
+    gaia_dr4_source_id
 FROM (
-    SELECT gaia_source_id, bsc_hr_number, input_name AS name
+    SELECT gaia_source_id, bsc_hr_number, gaia_dr4_source_id, input_name AS name
     FROM pg.stars
     UNION ALL
-    SELECT gaia_source_id, bsc_hr_number, UNNEST(name_aliases) AS name
+    SELECT gaia_source_id, bsc_hr_number, gaia_dr4_source_id, UNNEST(name_aliases) AS name
     FROM pg.stars
     WHERE name_aliases IS NOT NULL
 )
@@ -333,7 +335,8 @@ def _common_name_expr(alias_col: str, input_col: str, id_col: str) -> str:
         )[1],
         {alias_col}[1],
         {input_col},
-        CAST({id_col} AS VARCHAR)
+        CAST({id_col} AS VARCHAR),
+        'Gaia DR4 ' || CAST({id_col.replace("gaia_source_id", "gaia_dr4_source_id")} AS VARCHAR)
     )"""
 
 
@@ -371,6 +374,7 @@ SELECT
     s.star_id,
     s.gaia_source_id,
     s.bsc_hr_number,
+    s.gaia_dr4_source_id,
     {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS label,
     g.yr, g.half,
     tp.n AS within_n,
@@ -481,7 +485,7 @@ WHERE h.obs_date IS NOT NULL AND h.star_id IS NOT NULL AND h.instrument IS NOT N
 
 DIVERSITY_FINAL_QUERY = f"""
 SELECT
-    s.star_id, s.gaia_source_id, s.bsc_hr_number,
+    s.star_id, s.gaia_source_id, s.bsc_hr_number, s.gaia_dr4_source_id,
     {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS label,
     g.yr, g.half, g.cum_instrument_count, g.cum_loglam_covered
 FROM diversity_grid_filled g
@@ -628,6 +632,7 @@ WITH obs_counts AS (
 )
 SELECT
     s.gaia_source_id,
+    s.gaia_dr4_source_id,
     s.phot_bp_mean_mag - s.phot_rp_mean_mag AS bp_rp,
     s.phot_g_mean_mag + 5 * log10(s.parallax) - 10 AS abs_g_mag,
     {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS label
@@ -839,7 +844,7 @@ def _export_cmd_presets(con: duckdb.DuckDBPyConnection, presets_path: str, stars
     tmp_path = stars_path + ".tmp"
     con.execute(_localize(f"""
         COPY (
-            SELECT m.preset_key, m.rnk AS obs_rank, m.n_obs, s.gaia_source_id,
+            SELECT m.preset_key, m.rnk AS obs_rank, m.n_obs, s.gaia_source_id, s.gaia_dr4_source_id,
                    {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS label,
                    p.phot_g_mean_mag, p.bp_rp, p.abs_g_mag, p.teff_gspphot, p.logg_gspphot, p.mh_gspphot
             FROM cmd_members m
@@ -877,23 +882,23 @@ FASTEST_MOVERS_TOP_N = 20
 
 STATS_QUERIES = {
     "most_observed": f"""
-        SELECT s.gaia_source_id, s.bsc_hr_number,
+        SELECT s.gaia_source_id, s.bsc_hr_number, s.gaia_dr4_source_id,
                {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS known_as,
                count(*) AS n
         FROM pg.spectroscopy_holdings h
         JOIN pg.stars s ON s.star_id = h.star_id
-        GROUP BY s.star_id, s.gaia_source_id, s.bsc_hr_number, s.name_aliases, s.input_name
+        GROUP BY s.star_id, s.gaia_source_id, s.bsc_hr_number, s.gaia_dr4_source_id, s.name_aliases, s.input_name
         ORDER BY n DESC
         LIMIT {MOST_OBSERVED_TOP_N}
     """,
     "trending": f"""
-        SELECT s.gaia_source_id, s.bsc_hr_number,
+        SELECT s.gaia_source_id, s.bsc_hr_number, s.gaia_dr4_source_id,
                {_common_name_expr('s.name_aliases', 's.input_name', 's.gaia_source_id')} AS known_as,
                count(*) AS n
         FROM pg.spectroscopy_holdings h
         JOIN pg.stars s ON s.star_id = h.star_id
         WHERE h.obs_date >= CURRENT_DATE - INTERVAL '{TRENDING_YEARS}' YEAR
-        GROUP BY s.star_id, s.gaia_source_id, s.bsc_hr_number, s.name_aliases, s.input_name
+        GROUP BY s.star_id, s.gaia_source_id, s.bsc_hr_number, s.gaia_dr4_source_id, s.name_aliases, s.input_name
         ORDER BY n DESC
         LIMIT {TRENDING_TOP_N}
     """,
@@ -918,7 +923,7 @@ STATS_QUERIES = {
         ORDER BY n DESC
     """,
     "nearest": f"""
-        SELECT gaia_source_id, bsc_hr_number,
+        SELECT gaia_source_id, bsc_hr_number, gaia_dr4_source_id,
                {_common_name_expr('name_aliases', 'input_name', 'gaia_source_id')} AS known_as,
                1000.0 / parallax AS distance_pc
         FROM pg.stars
@@ -927,7 +932,7 @@ STATS_QUERIES = {
         LIMIT {NEAREST_TOP_N}
     """,
     "fastest_movers": f"""
-        SELECT gaia_source_id, bsc_hr_number,
+        SELECT gaia_source_id, bsc_hr_number, gaia_dr4_source_id,
                {_common_name_expr('name_aliases', 'input_name', 'gaia_source_id')} AS known_as,
                sqrt(pmra * pmra + pmdec * pmdec) AS total_pm
         FROM pg.stars

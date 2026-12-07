@@ -89,7 +89,8 @@ UPDATE stars SET
     dr3_ra = NULL, dr3_dec = NULL, dr3_ref_epoch = NULL, dr3_pmra = NULL, dr3_pmdec = NULL,
     dr3_parallax = NULL, dr3_phot_g_mean_mag = NULL, dr3_phot_bp_mean_mag = NULL, dr3_phot_rp_mean_mag = NULL,
     astrometry_release = 'dr3'
-WHERE astrometry_release = 'dr4' AND star_id BETWEEN %(lo)s AND %(hi)s
+WHERE astrometry_release = 'dr4' AND dr3_ra IS NOT NULL  -- switched by this script, not DR4-only stars
+  AND star_id BETWEEN %(lo)s AND %(hi)s
 """
 
 # Newly assigned stars (weekly): their DR4 rows aren't in
@@ -136,7 +137,11 @@ def switch_new_stars(conn: psycopg.Connection) -> int:
     last run -- the ones whose DR4 rows this call copies from the mirror.
     Does nothing until the full switch (no flags) has been run once by
     hand, so a cron run never makes the initial ~17.5M-star switch."""
-    if conn.execute("SELECT NOT EXISTS (SELECT 1 FROM stars WHERE astrometry_release = 'dr4')").fetchone()[0]:
+    # A star moved from DR3 (dr3_ra kept) -- not merely any 'dr4' star:
+    # DR4-only stars are 'dr4' from the start (ingest/dr4.py).
+    if conn.execute(
+        "SELECT NOT EXISTS (SELECT 1 FROM stars WHERE astrometry_release = 'dr4' AND dr3_ra IS NOT NULL)"
+    ).fetchone()[0]:
         logger.info("the full DR4 switch hasn't been run yet; --new-stars does nothing until it has")
         return 0
     ids = [r[0] for r in conn.execute(NEW_STAR_IDS_SQL).fetchall()]

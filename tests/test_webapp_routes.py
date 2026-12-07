@@ -2,7 +2,13 @@ import io
 
 import pytest
 
-from tests.conftest import WEBAPP_TEST_ARCHIVE_CODE, WEBAPP_TEST_ARCHIVE_CODE_B, WEBAPP_TEST_STAR_1, WEBAPP_TEST_STAR_2
+from tests.conftest import (
+    WEBAPP_TEST_ARCHIVE_CODE,
+    WEBAPP_TEST_ARCHIVE_CODE_B,
+    WEBAPP_TEST_DR4_ID_OF_STAR_1,
+    WEBAPP_TEST_STAR_1,
+    WEBAPP_TEST_STAR_2,
+)
 
 
 def test_search_by_name_returns_grouped_holdings(client):
@@ -703,9 +709,11 @@ def test_cmd_csv_export_lists_stars_with_gaia_parameters(client):
     assert resp.mimetype == "text/csv"
     lines = resp.get_data(as_text=True).splitlines()
     assert lines[0] == (
-        "gaia_source_id,known_as,phot_g_mean_mag,bp_rp,abs_g_mag,teff_gspphot,logg_gspphot,mh_gspphot,n_obs"
+        "gaia_source_id,gaia_dr4_source_id,known_as,phot_g_mean_mag,bp_rp,abs_g_mag,teff_gspphot,logg_gspphot,"
+        "mh_gspphot,n_obs"
     )
     row = next(line for line in lines if line.startswith(str(WEBAPP_TEST_STAR_1)))
+    assert row.split(",")[1] == str(WEBAPP_TEST_DR4_ID_OF_STAR_1)
     assert "5200.0" in row
     assert row.endswith(",3")  # 2 holdings in archive A + 1 in archive B
     assert len(client.get("/cmd?teff_min=6000&format=csv").get_data(as_text=True).splitlines()) == 1

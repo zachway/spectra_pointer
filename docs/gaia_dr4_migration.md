@@ -292,6 +292,41 @@ with (the DR3 values are kept), and the DR4 mirror holds the full ~2.8B
   that bulk switch has been run by hand, and afterwards only switches stars
   newly given a DR4 id — it never makes the bulk switch itself.
 
+## Step 2, part 2: stars that exist only in DR4
+
+Decided 2026-12-02: register a DR4 source as a new star only if it has no DR3
+counterpart. `ingest/dr4.py`'s `register_dr4_sources(conn, dr4_ids, lookup)`
+is what the DR4 fallback (next part) calls for an untracked winner:
+
+1. a star that already carries the DR4 id is reused;
+2. otherwise ESA's `dr3_neighbourhood` is asked for a probable DR3
+   counterpart (`Dr3CounterpartLookup`, which reads the Flatiron file holding
+   that DR4 id's region and caches files per process). With one, the star is
+   the DR3 star: reused if tracked, else registered by DR3 id from the local
+   DR3 mirror as before; the DR4 id is attached if the star has none, and
+   the weekly `switch_stars_to_dr4 --new-stars` moves it to DR4 astrometry;
+3. only without one is a **DR4-only star** created: `gaia_source_id` NULL,
+   `gaia_dr4_source_id` set, `astrometry_release = 'dr4'`,
+   `dr4_match_status = 'dr4_only'`, astrometry from `gaia_dr4_source_mirror`.
+
+Migration `0021_dr4_only_stars.sql` relaxes the `stars` CHECK (a Gaia star
+needs a DR3 or a DR4 id) and adds the `dr4_only` status.
+
+Webapp and export: every precomputed export table that carries
+`gaia_source_id` also carries `gaia_dr4_source_id` (sky sample, leaderboard,
+diversity, CMD tables, the stats lists, `star_name_index`), and labels fall
+back to "Gaia DR4 <id>". Every link the site generates, including the
+JavaScript click-throughs on the sky map, CMD and timeplots, now uses the
+same release-aware query string (DR4 id where the star has one). The star
+page has a DR4-only branch (SIMBAD link by position), and the batch lookup
+finds DR4-only stars by DR4 id ("tracked (Gaia DR4 only)"). The webapp reads
+`gaia_dr4_source_id` from a precomputed view only if the snapshot has it, so
+it works against snapshots exported before this change.
+
+`switch_stars_to_dr4`: `--undo` only touches stars it switched (`dr3_ra`
+set), and the weekly `--new-stars` gate looks for a switched star, not just
+any `dr4` star -- DR4-only stars are `dr4` from the start.
+
 ## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check
