@@ -41,6 +41,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import numpy as np
 import psycopg
 
 from scripts.load_dr3_neighbourhood import _http_session, list_mirror_files, region_cell_range, region_of
@@ -57,16 +58,14 @@ MIRROR_COLUMNS = (
     "phot_g_mean_mag", "phot_bp_mean_mag", "phot_rp_mean_mag", "in_gaia_source",
 )
 
-REGION_SQL = """
-COPY (
-    SELECT a.source_id, a.ra, a.dec, a.ref_epoch, a.pmra, a.pmdec, a.parallax,
-           p.phot_g_mean_mag, p.phot_bp_mean_mag, p.phot_rp_mean_mag, a.in_gaia_source
-    FROM (SELECT source_id, ra, dec, ref_epoch, pmra, pmdec, parallax, in_gaia_source
-          FROM read_parquet({astrometry})) a
-    LEFT JOIN (SELECT source_id, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag
-               FROM read_parquet({photometry})) p USING (source_id)
-    ORDER BY a.source_id
-) TO '{out}' (FORMAT csv, HEADER false)
+REGION_TABLE_SQL = """
+CREATE OR REPLACE TEMP TABLE region_rows AS
+SELECT a.source_id, a.ra, a.dec, a.ref_epoch, a.pmra, a.pmdec, a.parallax,
+       p.phot_g_mean_mag, p.phot_bp_mean_mag, p.phot_rp_mean_mag, a.in_gaia_source
+FROM (SELECT source_id, ra, dec, ref_epoch, pmra, pmdec, parallax, in_gaia_source
+      FROM read_parquet({astrometry})) a
+LEFT JOIN (SELECT source_id, phot_g_mean_mag, phot_bp_mean_mag, phot_rp_mean_mag
+           FROM read_parquet({photometry})) p USING (source_id)
 """
 
 
@@ -111,17 +110,33 @@ def _duckdb_per_thread(temp_dir: str):
     return con
 
 
-def stage_region(con, astrometry: list[str], photometry: list[str], out: str) -> None:
-    """Join one region's astrometry and photometry files into a sorted CSV."""
-    con.execute(REGION_SQL.format(astrometry=repr(astrometry), photometry=repr(photometry), out=out))
+def stage_region(con, astrometry: list[str], photometry: list[str], out: str, star_out: str, our_ids) -> None:
+    """Join one region's astrometry and photometry files into a CSV sorted by
+    source_id (for the mirror), and write the rows for our stars' DR4 ids in
+    this region (our_ids) to star_out.
+
+    Our stars' rows are picked out here, in DuckDB, rather than by joining
+    stars against gaia_dr4_source_mirror after the COPY: that join leans on
+    the mirror's BRIN index, which ignores not-yet-summarized pages -- i.e.
+    everything loaded since the last vacuum -- so each region rescanned the
+    whole growing table (observed 2026-12-07: ~3 min per region and falling
+    throughput, holding a lock on stars meanwhile)."""
+    con.execute(REGION_TABLE_SQL.format(astrometry=repr(astrometry), photometry=repr(photometry)))
+    con.execute(f"COPY (SELECT * FROM region_rows ORDER BY source_id) TO '{out}' (FORMAT csv, HEADER false)")
+    ids = [int(i) for i in our_ids]
+    con.execute("CREATE OR REPLACE TEMP TABLE our_ids AS SELECT unnest(?::BIGINT[]) AS id", [ids])
+    con.execute(
+        f"COPY (SELECT r.* FROM region_rows r JOIN our_ids o ON o.id = r.source_id) "
+        f"TO '{star_out}' (FORMAT csv, HEADER false)"
+    )
 
 
-def load_region(conn: psycopg.Connection, region: str, csv_path: str) -> tuple[int, int]:
-    """COPY one region's CSV into the mirror, copy our stars' rows, log it --
-    one transaction. Returns (rows, star rows)."""
+def load_region(conn: psycopg.Connection, region: str, csv_path: str, star_csv_path: str) -> tuple[int, int]:
+    """COPY one region's CSV into the mirror and its star rows into
+    gaia_dr4_star_astrometry, and log it -- one transaction. Returns (rows,
+    star rows)."""
     if not conn.autocommit:
         raise ValueError("load_region needs an autocommit connection so each region commits on its own")
-    lo, hi = region_cell_range(region)
     cols = ", ".join(MIRROR_COLUMNS)
     with conn.transaction():
         with conn.cursor() as cur:
@@ -131,17 +146,18 @@ def load_region(conn: psycopg.Connection, region: str, csv_path: str) -> tuple[i
                     while block := fh.read(1 << 22):
                         rows += block.count(b"\n")  # numeric/boolean columns only: no embedded newlines
                         copy.write(block)
+            # Via a temp table so a row already there (e.g. from the weekly
+            # new-star switch) is skipped rather than failing the COPY.
             cur.execute(
-                f"""
-                INSERT INTO gaia_dr4_star_astrometry ({cols})
-                SELECT {', '.join('m.' + c for c in MIRROR_COLUMNS)}
-                FROM stars s
-                JOIN gaia_dr4_source_mirror m ON m.source_id = s.gaia_dr4_source_id
-                WHERE s.gaia_dr4_source_id BETWEEN %(lo)s AND %(hi)s
-                  AND m.source_id BETWEEN %(lo)s AND %(hi)s
-                ON CONFLICT (source_id) DO NOTHING
-                """,
-                {"lo": lo << 35, "hi": (hi << 35) - 1},
+                "CREATE TEMP TABLE IF NOT EXISTS region_star_rows (LIKE gaia_dr4_star_astrometry) ON COMMIT DELETE ROWS"
+            )
+            with cur.copy(f"COPY region_star_rows ({cols}) FROM STDIN WITH (FORMAT csv)") as copy:
+                with open(star_csv_path, "rb") as fh:
+                    while block := fh.read(1 << 22):
+                        copy.write(block)
+            cur.execute(
+                f"INSERT INTO gaia_dr4_star_astrometry ({cols}) SELECT {cols} FROM region_star_rows "
+                "ON CONFLICT (source_id) DO NOTHING"
             )
             star_rows = cur.rowcount
             cur.execute(
@@ -165,16 +181,24 @@ def load_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_ALL_SOURCE_UR
         todo = todo[:limit_regions]
     logger.info("%d regions listed, %d loaded, %d to load now", len(files_by_region), len(done), len(todo))
 
+    # Our stars' DR4 ids, sorted: each worker takes its region's slice.
+    with conn.cursor() as cur:
+        cur.execute("SELECT gaia_dr4_source_id FROM stars WHERE gaia_dr4_source_id IS NOT NULL ORDER BY 1")
+        our_ids = np.fromiter((r[0] for r in cur), dtype=np.int64)
+
     tmpdir = tempfile.mkdtemp(prefix="gaia_dr4_mirror_")
     duck = _duckdb_per_thread(os.path.join(tmpdir, "duckdb_spill"))
 
-    def work(region: str) -> str:
+    def work(region: str) -> tuple[str, str]:
         out = os.path.join(tmpdir, f"{region}.csv")
+        star_out = os.path.join(tmpdir, f"{region}.stars.csv")
         astrometry, photometry = files_by_region[region]
+        lo, hi = region_cell_range(region)
+        region_ids = our_ids[np.searchsorted(our_ids, lo << 35):np.searchsorted(our_ids, hi << 35)]
         for attempt in range(1, REGION_RETRIES + 1):
             try:
-                stage_region(duck(), astrometry, photometry, out)
-                return out
+                stage_region(duck(), astrometry, photometry, out, star_out, region_ids)
+                return out, star_out
             except Exception as e:
                 if attempt == REGION_RETRIES:
                     raise
@@ -203,15 +227,17 @@ def load_mirror(conn: psycopg.Connection, base_url: str = FLATIRON_ALL_SOURCE_UR
                     futures[pool.submit(work, nxt)] = nxt
                 n += 1
                 try:
-                    out = fut.result()
+                    out, star_out = fut.result()
                 except Exception as e:
                     logger.error("region %s failed: %s", region, e)
                     failed.append(region)
                     continue
                 try:
-                    rows, star_rows = load_region(conn, region, out)
+                    rows, star_rows = load_region(conn, region, out, star_out)
                 finally:
-                    os.remove(out)
+                    for path in (out, star_out):
+                        if os.path.exists(path):
+                            os.remove(path)
                 loaded += rows
                 star_total += star_rows
                 if n % 10 == 0 or n == len(todo):

@@ -162,12 +162,14 @@ def test_stage_region_joins_and_sorts(tmp_path):
     import duckdb
 
     files = _region_files(tmp_path)
-    out = str(tmp_path / "r.csv")
-    load_gaia_dr4_mirror.stage_region(duckdb.connect(), *files[REGION], out)
+    out, star_out = str(tmp_path / "r.csv"), str(tmp_path / "r.stars.csv")
+    load_gaia_dr4_mirror.stage_region(duckdb.connect(), *files[REGION], out, star_out, [R_LO + 3, R_LO + 99])
     lines = open(out).read().splitlines()
     assert [int(line.split(",")[0]) for line in lines] == [R_LO + 1, R_LO + 2, R_LO + 3]
     assert lines[1].split(",")[7:10] == ["", "", ""]  # no photometry row: NULLs
     assert lines[1].split(",")[3] == "2014.68"       # per-source epoch kept
+    # Only our stars' ids (R_LO+99 isn't in the region's files).
+    assert [int(line.split(",")[0]) for line in open(star_out).read().splitlines()] == [R_LO + 3]
 
 
 def test_load_mirror_loads_regions_extracts_our_stars_and_resumes(aconn, tmp_path):
@@ -184,9 +186,21 @@ def test_load_mirror_loads_regions_extracts_our_stars_and_resumes(aconn, tmp_pat
     assert load_gaia_dr4_mirror.load_mirror(aconn, files_by_region=files) == (0, [])
 
 
+def test_load_region_skips_a_star_row_already_staged(aconn, tmp_path):
+    # e.g. copied by the weekly new-star switch before its region was loaded
+    _stage(aconn, [(1, 9.9, 9.9, 2017.5, 1.0, 1.0, 1.0, 9.0, 9.5, 8.5)])
+    region_csv, star_csv = tmp_path / "r.csv", tmp_path / "s.csv"
+    row = f"{R_LO + 1},1.0,1.0,2017.5,1.0,1.0,1.0,12.0,12.5,11.5,true\n"
+    region_csv.write_text(row)
+    star_csv.write_text(row)
+    assert load_gaia_dr4_mirror.load_region(aconn, REGION, str(region_csv), str(star_csv)) == (1, 0)
+    assert aconn.execute("SELECT ra FROM gaia_dr4_star_astrometry WHERE source_id = %s",
+                         (R_LO + 1,)).fetchone()[0] == 9.9
+
+
 def test_load_region_refuses_non_autocommit(conn, tmp_path):
     with pytest.raises(ValueError, match="autocommit"):
-        load_gaia_dr4_mirror.load_region(conn, REGION, str(tmp_path / "x.csv"))
+        load_gaia_dr4_mirror.load_region(conn, REGION, str(tmp_path / "x.csv"), str(tmp_path / "y.csv"))
 
 
 def test_dr4_only_stars_neither_open_the_weekly_gate_nor_get_undone(aconn):
