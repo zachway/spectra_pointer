@@ -291,7 +291,7 @@ def test_gaia_healpix_pool_queries_local_mirror(conn):
     conn.commit()
     try:
         rows = positional_fallback._gaia_healpix_pool([pix])
-        assert rows == [(inside_id, 50.0, 20.0, 1.0, -1.0, 12.5)]
+        assert rows == [(inside_id, 50.0, 20.0, 1.0, -1.0, 12.5, 2016.0)]  # DR3 pool: fixed 2016.0 epoch
     finally:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM gaia_source_lite_mirror WHERE source_id IN (%s, %s)", (inside_id, outside_id))
