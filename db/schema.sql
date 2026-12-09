@@ -533,7 +533,8 @@ CREATE TABLE gaia_dr4_star_astrometry (
 -- spectroscopy_holdings changes when a row is written here.
 CREATE TABLE dr4_rematch (
     holding_id      BIGINT NOT NULL REFERENCES spectroscopy_holdings(id) ON DELETE CASCADE,
-    population      TEXT NOT NULL CHECK (population IN ('positional', 'direct', 'name')),
+    population      TEXT NOT NULL CONSTRAINT dr4_rematch_population_check
+                        CHECK (population IN ('positional', 'direct', 'name', 'shitty')),
     outcome         TEXT NOT NULL CHECK (outcome IN (
                         'same', 'new_match', 'changed', 'lost', 'ambiguous', 'none', 'disagrees'
                     )),
@@ -543,6 +544,7 @@ CREATE TABLE dr4_rematch (
     sep_arcsec      REAL,
     checked_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     applied_at      TIMESTAMPTZ,
+    new_dr4_source_id BIGINT,  -- 'shitty': an untracked DR4 winner (migration 0023)
     PRIMARY KEY (holding_id, population)
 );
 

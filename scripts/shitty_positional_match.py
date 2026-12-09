@@ -74,7 +74,7 @@ logger = logging.getLogger(__name__)
 # entire backlog's full columns at once.
 CANDIDATE_PAGE_SIZE = 1_000_000
 
-def _candidate_where(skipped_only: bool, no_star_only: bool = False) -> str:
+def _candidate_where(skipped_only: bool, no_star_only: bool = False, propose_starred: bool = False) -> str:
     """See module docstring for skipped_only's meaning: 'skipped' alone
     (never yet touched by this fallback) for a cheap incremental pass, or
     'skipped' plus 'needs_review' (also re-check what this fallback already
@@ -90,6 +90,15 @@ def _candidate_where(skipped_only: bool, no_star_only: bool = False) -> str:
     forever. Verified against prod on 2026-09-09: 13,679 rows with obs_date
     IS NULL and 4,297 with raw_dec outside [-90, 90] among the ~13.1M
     candidates otherwise matching this WHERE."""
+    if propose_starred:
+        # --propose-starred: this fallback's own matches that have a star,
+        # not yet re-checked against DR4 (resumable via dr4_rematch).
+        return (
+            "match_method = 'shitty_positional_match' AND star_id IS NOT NULL "
+            "AND raw_ra IS NOT NULL AND raw_dec IS NOT NULL AND obs_date IS NOT NULL AND raw_dec BETWEEN -90 AND 90 "
+            "AND NOT EXISTS (SELECT 1 FROM dr4_rematch d WHERE d.holding_id = spectroscopy_holdings.id "
+            "AND d.population = 'shitty')"
+        )
     match_statuses = "('skipped')" if skipped_only else "('skipped', 'needs_review')"
     where = (
         f"match_status IN {match_statuses} AND raw_ra IS NOT NULL AND raw_dec IS NOT NULL "
@@ -109,13 +118,14 @@ def _candidate_where(skipped_only: bool, no_star_only: bool = False) -> str:
 
 def _index_candidates_by_cell(
     conn: psycopg.Connection, only_archives: list[str] | None, skipped_only: bool = False, no_star_only: bool = False,
+    propose_starred: bool = False,
 ) -> dict[int, list[tuple[str, str]]]:
     """Lightweight (archive_code, archive_obs_id, ra, dec) pass over the
     whole backlog, immediately reduced to just (archive_code, archive_obs_id)
     keys grouped by HEALPix cell -- never materializes a plain list of every
     candidate's full row, only this per-cell index, which is what decides
     page boundaries."""
-    query = f"SELECT archive_code, archive_obs_id, raw_ra, raw_dec FROM spectroscopy_holdings WHERE {_candidate_where(skipped_only, no_star_only)}"
+    query = f"SELECT archive_code, archive_obs_id, raw_ra, raw_dec FROM spectroscopy_holdings WHERE {_candidate_where(skipped_only, no_star_only, propose_starred)}"
     params: tuple = ()
     if only_archives:
         query += " AND archive_code = ANY(%s)"
@@ -153,7 +163,7 @@ def _page_candidates_by_cell(by_cell: dict[int, list[tuple[str, str]]], page_siz
 
 
 def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, str]], skipped_only: bool = False,
-                         no_star_only: bool = False) -> dict:
+                         no_star_only: bool = False, propose_starred: bool = False) -> dict:
     by_archive_ids: dict[str, list[str]] = defaultdict(list)
     for archive_code, archive_obs_id in page_keys:
         by_archive_ids[archive_code].append(archive_obs_id)
@@ -162,7 +172,7 @@ def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, st
         SELECT archive_code, archive_obs_id, archive_url, instrument, obs_date, program_id,
                raw_target_name, raw_ra, raw_dec
         FROM spectroscopy_holdings
-        WHERE archive_code = %s AND archive_obs_id = ANY(%s) AND {_candidate_where(skipped_only, no_star_only)}
+        WHERE archive_code = %s AND archive_obs_id = ANY(%s) AND {_candidate_where(skipped_only, no_star_only, propose_starred)}
     """
     rows: list[tuple] = []
     with conn.cursor() as cur:
@@ -172,9 +182,63 @@ def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, st
     return _rows_to_records_by_archive(rows)
 
 
+PROPOSE_PAGE_SIZE = 50_000
+
+PROPOSAL_SQL = """
+INSERT INTO dr4_rematch (holding_id, population, outcome, old_star_id, new_star_id, new_dr4_source_id, sep_arcsec)
+SELECT h.id, 'shitty',
+       CASE WHEN %(star)s::bigint IS NULL AND %(dr4)s::bigint IS NULL THEN 'lost'
+            WHEN %(star)s::bigint = h.star_id THEN 'same'
+            ELSE 'changed' END,
+       h.star_id, %(star)s::bigint, %(dr4)s::bigint, %(sep)s
+FROM spectroscopy_holdings h
+WHERE h.archive_code = %(archive)s AND h.archive_obs_id = %(obs)s
+ON CONFLICT (holding_id, population) DO UPDATE SET
+    outcome = EXCLUDED.outcome, old_star_id = EXCLUDED.old_star_id, new_star_id = EXCLUDED.new_star_id,
+    new_dr4_source_id = EXCLUDED.new_dr4_source_id, sep_arcsec = EXCLUDED.sep_arcsec,
+    checked_at = now(), applied_at = NULL
+"""
+
+
+def _write_proposals(conn: psycopg.Connection, proposals: list[tuple], lookup) -> None:
+    """Store --propose-starred decisions in dr4_rematch. An untracked DR4
+    winner that is the DR4 counterpart of a tracked DR3 star (ESA's
+    dr3_neighbourhood, read-only) is proposed as that star."""
+    untracked = sorted({p[3] for p in proposals if p[2] is None and p[3] is not None})
+    star_by_dr4: dict[int, int] = {}
+    if untracked:
+        counterparts = lookup.dr3_counterparts(untracked)
+        dr3_ids = sorted({d for ids in counterparts.values() for d in ids})
+        with conn.cursor() as cur:
+            cur.execute("SELECT gaia_source_id, star_id FROM stars WHERE gaia_source_id = ANY(%s)", (dr3_ids,))
+            star_by_dr3 = dict(cur.fetchall())
+        for dr4_id, ids in counterparts.items():
+            for d in ids:
+                if d in star_by_dr3:
+                    star_by_dr4[dr4_id] = star_by_dr3[d]
+                    break
+    rows = []
+    for archive, obs, star_id, dr4_id, sep in proposals:
+        if star_id is None and dr4_id in star_by_dr4:
+            star_id, dr4_id = star_by_dr4[dr4_id], None
+        rows.append({"archive": archive, "obs": obs, "star": star_id, "dr4": dr4_id, "sep": sep})
+    with conn.cursor() as cur:
+        cur.executemany(PROPOSAL_SQL, rows)
+    conn.commit()
+
+
 def run(conn: psycopg.Connection, only_archives: list[str] | None = None, skipped_only: bool = False,
-        no_star_only: bool = False) -> dict:
-    by_cell = _index_candidates_by_cell(conn, only_archives, skipped_only=skipped_only, no_star_only=no_star_only)
+        no_star_only: bool = False, propose_starred: bool = False) -> dict:
+    lookup = None
+    if propose_starred:
+        from ingest.dr4 import Dr3CounterpartLookup
+        from sync.positional_fallback import gaia_release_for_fallback
+
+        if gaia_release_for_fallback(conn) != "dr4":
+            raise SystemExit("--propose-starred re-checks against DR4: the DR4 mirror isn't complete")
+        lookup = Dr3CounterpartLookup()
+    by_cell = _index_candidates_by_cell(conn, only_archives, skipped_only=skipped_only, no_star_only=no_star_only,
+                                        propose_starred=propose_starred)
     total_candidates = sum(len(keys) for keys in by_cell.values())
     logger.info(
         "shitty_positional_match: %d candidates across %d HEALPix cells, paging by %d (skipped_only=%s)",
@@ -185,10 +249,17 @@ def run(conn: psycopg.Connection, only_archives: list[str] | None = None, skippe
     )
 
     totals: dict[str, int] = {}
-    for page_num, page_keys in enumerate(_page_candidates_by_cell(by_cell, CANDIDATE_PAGE_SIZE), start=1):
-        by_archive = _load_candidate_page(conn, page_keys, skipped_only=skipped_only, no_star_only=no_star_only)
+    page_size = PROPOSE_PAGE_SIZE if propose_starred else CANDIDATE_PAGE_SIZE
+    for page_num, page_keys in enumerate(_page_candidates_by_cell(by_cell, page_size), start=1):
+        by_archive = _load_candidate_page(conn, page_keys, skipped_only=skipped_only, no_star_only=no_star_only,
+                                          propose_starred=propose_starred)
         logger.info("shitty_positional_match: page %d, %d candidates across %d archives", page_num, len(page_keys), len(by_archive))
-        page_totals = run_shitty_positional_match(conn, by_archive)
+        if propose_starred:
+            proposals: list = []
+            page_totals = run_shitty_positional_match(conn, by_archive, propose=proposals)
+            _write_proposals(conn, proposals, lookup)
+        else:
+            page_totals = run_shitty_positional_match(conn, by_archive)
         for key, value in page_totals.items():
             totals[key] = totals.get(key, 0) + value
 
@@ -211,10 +282,17 @@ def main() -> None:
         help="only holdings with no star (skipped or needs_review) and no triage votes -- the Gaia DR4 re-run "
         "(see docs/gaia_dr4_migration.md); nothing already attached to a star is touched.",
     )
+    parser.add_argument(
+        "--propose-starred",
+        action="store_true",
+        help="re-check this fallback's matches that have a star against the DR4 pool, writing the decision to "
+        "dr4_rematch (population 'shitty': same/changed/lost) instead of changing the holding or registering stars",
+    )
     args = parser.parse_args()
 
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        totals = run(conn, only_archives=args.only, skipped_only=args.skipped_only, no_star_only=args.no_star_only)
+        totals = run(conn, only_archives=args.only, skipped_only=args.skipped_only, no_star_only=args.no_star_only,
+                     propose_starred=args.propose_starred)
     logger.info("done: %s", totals)
 
 
