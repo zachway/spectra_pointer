@@ -352,6 +352,35 @@ in which case the brightness rules usually call it ambiguous rather than
 pick one. Accepted: same "tolerable imprecision" as the rest of this
 fallback.
 
+## Step 2, part 4: re-checking existing holdings against DR4
+
+Done on prod 2026-12-07: `switch_stars_to_dr4` moved 17,509,118 stars to DR4
+astrometry (133 kept on DR3), followed by `VACUUM ANALYZE stars`, the
+Flatiron DR3 backfill for stars still on DR3 (1,808 filled), an export and
+a joy redeploy (unattended chain: `~/dr4_jobs/` on morgan). Every new sync
+has matched against DR4 positions since.
+
+`scripts/rematch_dr4.py` replays what's already stored; results go to
+`dr4_rematch` (migration `0022_dr4_rematch.sql`), and holdings only change
+through `apply`:
+
+| Subcommand | Holdings | What it does |
+|---|---|---|
+| `positional` | `positional_easy_match` with a raw position (matched, needs_review, skipped) | the matcher's tight-radius test against DR4 astrometry, grouped by sky cell and observation year; outcome `same` / `new_match` / `changed` / `lost` / `ambiguous` / `none`; resumable |
+| `direct` | `direct_gaia_column` | report-only: raw position vs the star's DR4 position at the observation epoch, per archive (>1″, >3″, >10″); holdings beyond `--threshold` (3″) written as `disagrees` — the internal check on ESA's mapping |
+| `names` | `name_resolved` | the same, flagging those beyond the matcher's 600″ name sanity radius |
+| `apply` | — | applies only `new_match` (a holding with no star now has exactly one), never to a holding with triage votes; `--dry-run` |
+| `report` | — | counts by population and outcome |
+
+`changed`, `lost`, `ambiguous` and `disagrees` are for review; nothing
+applies them.
+
+The wide-radius fallback's no-star holdings (9.08M) are re-run with
+`scripts.shitty_positional_match --no-star-only`: only holdings with no
+star and no triage votes, so nothing already attached is overwritten. With
+the DR4 mirror complete it uses the DR4 pool and registers DR4-only stars
+(part 3). Expect ~11 days; run detached.
+
 ## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check

@@ -74,7 +74,7 @@ logger = logging.getLogger(__name__)
 # entire backlog's full columns at once.
 CANDIDATE_PAGE_SIZE = 1_000_000
 
-def _candidate_where(skipped_only: bool) -> str:
+def _candidate_where(skipped_only: bool, no_star_only: bool = False) -> str:
     """See module docstring for skipped_only's meaning: 'skipped' alone
     (never yet touched by this fallback) for a cheap incremental pass, or
     'skipped' plus 'needs_review' (also re-check what this fallback already
@@ -91,21 +91,31 @@ def _candidate_where(skipped_only: bool) -> str:
     IS NULL and 4,297 with raw_dec outside [-90, 90] among the ~13.1M
     candidates otherwise matching this WHERE."""
     match_statuses = "('skipped')" if skipped_only else "('skipped', 'needs_review')"
-    return (
+    where = (
         f"match_status IN {match_statuses} AND raw_ra IS NOT NULL AND raw_dec IS NOT NULL "
         "AND obs_date IS NOT NULL AND raw_dec BETWEEN -90 AND 90"
     )
+    if no_star_only:
+        # The Gaia DR4 re-run (docs/gaia_dr4_migration.md): only holdings with
+        # no star, so nothing already matched is overwritten, and never one
+        # with triage votes -- those are for the triage quorum to decide.
+        where += (
+            " AND star_id IS NULL AND NOT EXISTS (SELECT 1 FROM skip_classifications c "
+            "WHERE c.archive_code = spectroscopy_holdings.archive_code "
+            "AND c.archive_obs_id = spectroscopy_holdings.archive_obs_id)"
+        )
+    return where
 
 
 def _index_candidates_by_cell(
-    conn: psycopg.Connection, only_archives: list[str] | None, skipped_only: bool = False,
+    conn: psycopg.Connection, only_archives: list[str] | None, skipped_only: bool = False, no_star_only: bool = False,
 ) -> dict[int, list[tuple[str, str]]]:
     """Lightweight (archive_code, archive_obs_id, ra, dec) pass over the
     whole backlog, immediately reduced to just (archive_code, archive_obs_id)
     keys grouped by HEALPix cell -- never materializes a plain list of every
     candidate's full row, only this per-cell index, which is what decides
     page boundaries."""
-    query = f"SELECT archive_code, archive_obs_id, raw_ra, raw_dec FROM spectroscopy_holdings WHERE {_candidate_where(skipped_only)}"
+    query = f"SELECT archive_code, archive_obs_id, raw_ra, raw_dec FROM spectroscopy_holdings WHERE {_candidate_where(skipped_only, no_star_only)}"
     params: tuple = ()
     if only_archives:
         query += " AND archive_code = ANY(%s)"
@@ -142,7 +152,8 @@ def _page_candidates_by_cell(by_cell: dict[int, list[tuple[str, str]]], page_siz
         yield page
 
 
-def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, str]], skipped_only: bool = False) -> dict:
+def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, str]], skipped_only: bool = False,
+                         no_star_only: bool = False) -> dict:
     by_archive_ids: dict[str, list[str]] = defaultdict(list)
     for archive_code, archive_obs_id in page_keys:
         by_archive_ids[archive_code].append(archive_obs_id)
@@ -151,7 +162,7 @@ def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, st
         SELECT archive_code, archive_obs_id, archive_url, instrument, obs_date, program_id,
                raw_target_name, raw_ra, raw_dec
         FROM spectroscopy_holdings
-        WHERE archive_code = %s AND archive_obs_id = ANY(%s) AND {_candidate_where(skipped_only)}
+        WHERE archive_code = %s AND archive_obs_id = ANY(%s) AND {_candidate_where(skipped_only, no_star_only)}
     """
     rows: list[tuple] = []
     with conn.cursor() as cur:
@@ -161,8 +172,9 @@ def _load_candidate_page(conn: psycopg.Connection, page_keys: list[tuple[str, st
     return _rows_to_records_by_archive(rows)
 
 
-def run(conn: psycopg.Connection, only_archives: list[str] | None = None, skipped_only: bool = False) -> dict:
-    by_cell = _index_candidates_by_cell(conn, only_archives, skipped_only=skipped_only)
+def run(conn: psycopg.Connection, only_archives: list[str] | None = None, skipped_only: bool = False,
+        no_star_only: bool = False) -> dict:
+    by_cell = _index_candidates_by_cell(conn, only_archives, skipped_only=skipped_only, no_star_only=no_star_only)
     total_candidates = sum(len(keys) for keys in by_cell.values())
     logger.info(
         "shitty_positional_match: %d candidates across %d HEALPix cells, paging by %d (skipped_only=%s)",
@@ -174,7 +186,7 @@ def run(conn: psycopg.Connection, only_archives: list[str] | None = None, skippe
 
     totals: dict[str, int] = {}
     for page_num, page_keys in enumerate(_page_candidates_by_cell(by_cell, CANDIDATE_PAGE_SIZE), start=1):
-        by_archive = _load_candidate_page(conn, page_keys, skipped_only=skipped_only)
+        by_archive = _load_candidate_page(conn, page_keys, skipped_only=skipped_only, no_star_only=no_star_only)
         logger.info("shitty_positional_match: page %d, %d candidates across %d archives", page_num, len(page_keys), len(by_archive))
         page_totals = run_shitty_positional_match(conn, by_archive)
         for key, value in page_totals.items():
@@ -193,10 +205,16 @@ def main() -> None:
         "too -- a cheap incremental pass instead of the full multi-day backlog scan (see module docstring). "
         "This is what sync.reconcile runs on every pass; pass this directly for a manual one-off incremental run.",
     )
+    parser.add_argument(
+        "--no-star-only",
+        action="store_true",
+        help="only holdings with no star (skipped or needs_review) and no triage votes -- the Gaia DR4 re-run "
+        "(see docs/gaia_dr4_migration.md); nothing already attached to a star is touched.",
+    )
     args = parser.parse_args()
 
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        totals = run(conn, only_archives=args.only, skipped_only=args.skipped_only)
+        totals = run(conn, only_archives=args.only, skipped_only=args.skipped_only, no_star_only=args.no_star_only)
     logger.info("done: %s", totals)
 
 
