@@ -527,3 +527,23 @@ CREATE TABLE gaia_dr4_star_astrometry (
     phot_rp_mean_mag  REAL,
     in_gaia_source    BOOLEAN
 );
+
+-- Results of re-checking existing holdings against Gaia DR4 (scripts/
+-- rematch_dr4.py; see db/migrations/0022_dr4_rematch.sql). Nothing in
+-- spectroscopy_holdings changes when a row is written here.
+CREATE TABLE dr4_rematch (
+    holding_id      BIGINT NOT NULL REFERENCES spectroscopy_holdings(id) ON DELETE CASCADE,
+    population      TEXT NOT NULL CHECK (population IN ('positional', 'direct', 'name')),
+    outcome         TEXT NOT NULL CHECK (outcome IN (
+                        'same', 'new_match', 'changed', 'lost', 'ambiguous', 'none', 'disagrees'
+                    )),
+    old_star_id     BIGINT,
+    new_star_id     BIGINT,
+    n_candidates    INTEGER,
+    sep_arcsec      REAL,
+    checked_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    applied_at      TIMESTAMPTZ,
+    PRIMARY KEY (holding_id, population)
+);
+
+CREATE INDEX dr4_rematch_outcome_idx ON dr4_rematch (population, outcome);
