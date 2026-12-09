@@ -593,7 +593,7 @@ def _search_around(targets: SkyCoord, propagated: SkyCoord, ids: list, radius_ar
 
 
 def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[str, RawObservation]], pool: list[tuple],
-                  release: str = "dr3", dr4_lookup=None) -> dict:
+                  release: str = "dr3", dr4_lookup=None, propose: list | None = None) -> dict:
     """The local (DB + matching) work for one already-fetched HEALPix cell --
     split out from the Gaia fetch (_gaia_healpix_pool) so the fetch
     (network-bound, minutes) and this (DB + vectorized matching, fast) can be
@@ -744,6 +744,19 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                     candidates = tracked_untagged + list(by_gaia_id.values())
                     winner, reason = pick_best_candidate(archive_code, candidates)
 
+                    if propose is not None:
+                        # Propose mode (scripts.shitty_positional_match
+                        # --propose-starred): record the decision, register
+                        # nothing, write no holding.
+                        propose.append((
+                            archive_code, r.archive_obs_id,
+                            winner.star_id if winner else None,
+                            winner.gaia_dr4_source_id if winner and winner.star_id is None else None,
+                            float(winner.separation_arcsec) if winner else None,
+                        ))
+                        counts["shitty_matched" if winner else "no_confident_candidate"] += 1
+                        continue
+
                     if winner is None:
                         pending_rows.append(matcher.upsert_holding_row(archive_code, r, None, "shitty_positional_match", "needs_review", None))
                         counts["no_confident_candidate"] += 1
@@ -801,13 +814,15 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                     counts["shitty_matched"] += 1
                     logger.info("%s: shitty_positional_match %s -> star_id %d (%s)", archive_code, r.archive_obs_id, star_id, reason)
 
-        matcher.upsert_holdings_batch(cur, pending_rows)
+        if propose is None:
+            matcher.upsert_holdings_batch(cur, pending_rows)
     conn.commit()
     logger.info("healpix cell %d: %d records processed -> %s", cell, len(cell_records), counts)
     return counts
 
 
-def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: dict[str, list[RawObservation]]) -> dict:
+def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: dict[str, list[RawObservation]],
+                                propose: list | None = None) -> dict:
     """Entry point -- operates only on records that already carry a raw
     position (ra/dec/obs_date); a record with no position at all isn't in
     scope for this fallback. Always writes match_status='needs_review', never
@@ -871,7 +886,7 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
                 submit_next()  # keep the pipeline full as soon as a slot frees up
 
                 cell_entries = [entries[i] for i in idxs]
-                cell_counts = _process_cell(conn, cell, cell_entries, pool, release, dr4_lookup)
+                cell_counts = _process_cell(conn, cell, cell_entries, pool, release, dr4_lookup, propose)
                 for key, value in cell_counts.items():
                     counts[key] = counts.get(key, 0) + value
 

@@ -381,6 +381,19 @@ star and no triage votes, so nothing already attached is overwritten. With
 the DR4 mirror complete it uses the DR4 pool and registers DR4-only stars
 (part 3). Expect ~11 days; run detached.
 
+The wide-radius fallback's holdings that **have** a star (~4.2M) are
+re-checked with `scripts.shitty_positional_match --propose-starred`: the
+fallback's own candidate selection on the DR4 pool (same code path,
+`propose` mode in `sync/positional_fallback.py`), with the decision written
+to `dr4_rematch` as population `shitty` — `same`, `changed` (a different
+tracked star in `new_star_id`, or an untracked DR4 source in
+`new_dr4_source_id`) or `lost` (no confident winner now). Nothing is
+registered and no holding changes; an untracked DR4 winner that is the DR4
+counterpart of a tracked DR3 star (ESA's `dr3_neighbourhood`) is proposed
+as that star. Refuses to run unless the DR4 mirror is complete; resumable;
+writes results every 50k holdings. Migration `0023_dr4_rematch_shitty.sql`
+adds the population and `new_dr4_source_id`. Expect ~5 days.
+
 ## Step 2, later parts (not started)
 
 Re-match holdings against DR4 positions with our own matcher, as the check
