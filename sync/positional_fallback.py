@@ -40,7 +40,13 @@ candidate-density/distance/magnitude-gap analysis:
    G=16.92 source at only 6.6" in the same field) -- this is also the
    mechanism that protects against a
    transient (nova/CV) whose quiescent Gaia magnitude doesn't reflect what
-   made it observable. Unlike the faintness ceilings and contrast threshold,
+   made it observable. It only counts candidates at or brighter than the
+   archive's faintness ceiling (since 2026-12-10, user decision): a much
+   closer source fainter than the ceiling no longer blocks the winner. That
+   gives up the transient protection for transients fainter than the
+   ceiling in quiescence, in exchange for not letting faint/spurious Gaia DR4
+   detections near bright stars block ~400k otherwise-clear matches (see
+   pick_best_candidate). Unlike the faintness ceilings and contrast threshold,
    this specific ratio has NOT been empirically calibrated against known-good
    matches the way INSTRUMENT_MATCH_RADIUS_OVERRIDES_ARCSEC was (see
    sync.matcher) -- treat it as a starting guard, not a tuned constant.
@@ -509,12 +515,14 @@ def pick_best_candidate(archive_code: str, candidates: list[Candidate]) -> tuple
     winner = plausible[0]
 
     if len(plausible) == 1:
-        closer_but_excluded = [
-            c for c in candidates
-            if c is not winner and c.separation_arcsec < winner.separation_arcsec / PROXIMITY_OVERRIDE_RATIO
-        ]
-        if closer_but_excluded:
-            return None, "a much closer candidate was excluded by the faintness ceiling -- ambiguous, not confident"
+        # Candidates fainter than the archive's ceiling (or with no G) don't
+        # count against the winner, even much closer ones: they couldn't have
+        # been this spectrograph's target. Before 2026-12-10 they did, and
+        # on the full Gaia DR4 all_source pool -- which keeps faint/spurious
+        # detections near bright stars that DR3's catalogue had filtered out
+        # -- that blocked ~68% of the starred fallback holdings that came out
+        # 'lost' (median blocker G 20.8, 5.3 mag fainter than the real star).
+        # See module docstring point 5 for the trade-off (transients).
         return winner, "sole plausible candidate within radius"
 
     runner_up = plausible[1]

@@ -122,6 +122,20 @@ def test_proximity_override_blocks_bright_but_far_winner():
     assert "closer" in reason
 
 
+def test_candidates_fainter_than_the_ceiling_do_not_block_the_winner():
+    # Since 2026-12-10: a much closer source too faint for this archive (or
+    # with no G at all) couldn't have been its target, so it no longer
+    # blocks a plausible winner -- e.g. a spurious G~21 Gaia DR4 detection a
+    # few arcsec from the logged position, next to the real G=12 star.
+    ceiling = faintness_ceiling_mag("eso")
+    star = _cand(sep=20.0, mag=12.0, gaia_source_id=1)
+    junk = _cand(sep=2.0, mag=ceiling + 1.5, gaia_source_id=2)
+    no_g = _cand(sep=1.0, mag=None, gaia_source_id=3)
+    winner, reason = pick_best_candidate("eso", [star, junk, no_g])
+    assert winner is star
+    assert "sole plausible" in reason
+
+
 def test_close_bright_winner_not_blocked_by_distant_fainter_candidate():
     close_bright = _cand(sep=5.0, mag=10.0, gaia_source_id=1)
     far_faint = _cand(sep=50.0, mag=10.0 + MAG_CONTRAST_THRESHOLD_MAG + 0.5, gaia_source_id=2)
