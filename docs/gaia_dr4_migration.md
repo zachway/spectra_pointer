@@ -345,6 +345,16 @@ overrides. With the DR4 pool:
   only if there is none. If it can't be registered, the record stays
   unmatched (`needs_review`, no star).
 
+**Candidate pool = DR4 `gaia_source` only (since 2026-12-10).** The mirror
+holds all ~2.8B `all_source` sources, but the fallback draws candidates only
+from those with `in_gaia_source` (~2.0B). The first `--propose-starred`
+run, on the full set, left 24.7% of starred holdings "lost" (no confident
+winner), 92% of them for stars that have a DR4 id: the extra ~800M sources
+are mostly faint or spurious detections that become rivals in a 60″
+search. On 3,000 of those "lost" holdings, the full pool resolved 0 and the
+`gaia_source` pool resolved 2,521 (84%), every one back to its existing
+star. `SHITTY_MATCH_DR4_POOL=all` restores the full set.
+
 The pool's DR4 sources only collapse into tracked stars that have a DR4 id;
 the ~108k tracked stars without one (`no_probable_match`, `no_counterpart`)
 can still meet their DR4 counterpart as a separate, untracked candidate —
