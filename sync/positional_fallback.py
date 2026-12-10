@@ -40,7 +40,13 @@ candidate-density/distance/magnitude-gap analysis:
    G=16.92 source at only 6.6" in the same field) -- this is also the
    mechanism that protects against a
    transient (nova/CV) whose quiescent Gaia magnitude doesn't reflect what
-   made it observable. Unlike the faintness ceilings and contrast threshold,
+   made it observable. It only counts candidates at or brighter than the
+   archive's faintness ceiling (since 2026-12-10, user decision): a much
+   closer source fainter than the ceiling no longer blocks the winner. That
+   gives up the transient protection for transients fainter than the
+   ceiling in quiescence, in exchange for not letting faint/spurious Gaia DR4
+   detections near bright stars block ~400k otherwise-clear matches (see
+   pick_best_candidate). Unlike the faintness ceilings and contrast threshold,
    this specific ratio has NOT been empirically calibrated against known-good
    matches the way INSTRUMENT_MATCH_RADIUS_OVERRIDES_ARCSEC was (see
    sync.matcher) -- treat it as a starting guard, not a tuned constant.
@@ -251,15 +257,27 @@ FROM gaia_source_lite_mirror
 WHERE {ranges_clause}
 """
 
-# The DR4 counterpart (docs/gaia_dr4_migration.md, step 2): every DR4 source
-# (the full all_source set), with each source's own ref_epoch -- unlike DR3,
-# it isn't one fixed epoch for all sources. Same source_id-range scan: DR4
-# source_ids encode HEALPix the same way.
+# The DR4 counterpart (docs/gaia_dr4_migration.md, step 2), with each
+# source's own ref_epoch -- unlike DR3, it isn't one fixed epoch for all
+# sources. Same source_id-range scan: DR4 source_ids encode HEALPix the same
+# way.
+#
+# Candidates are DR4's high-quality gaia_source sources only
+# (in_gaia_source), not the full ~2.8B all_source set the mirror holds: the
+# ~800M extra sources are mostly faint or spurious detections, and in a 60"
+# search they add rivals that make the brightness rules give up. Measured
+# 2026-12-10 on 3,000 starred holdings that came out 'lost' on the full
+# pool: 0 resolved with the full pool vs 2,521 (84%, all back to their own
+# star) with gaia_source only. SHITTY_MATCH_DR4_POOL=all restores the full set.
 GAIA_DR4_MIRROR_QUERY = """
 SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag, ref_epoch
 FROM gaia_dr4_source_mirror
-WHERE {ranges_clause}
+WHERE {pool_filter}({ranges_clause})
 """
+
+
+def _dr4_pool_filter() -> str:
+    return "" if os.environ.get("SHITTY_MATCH_DR4_POOL", "").strip().lower() == "all" else "in_gaia_source AND "
 
 # Regions in the Flatiron DR4 mirror (scripts.load_gaia_dr4_mirror): the DR4
 # pool is only used once all are loaded -- a partial mirror would silently
@@ -509,12 +527,14 @@ def pick_best_candidate(archive_code: str, candidates: list[Candidate]) -> tuple
     winner = plausible[0]
 
     if len(plausible) == 1:
-        closer_but_excluded = [
-            c for c in candidates
-            if c is not winner and c.separation_arcsec < winner.separation_arcsec / PROXIMITY_OVERRIDE_RATIO
-        ]
-        if closer_but_excluded:
-            return None, "a much closer candidate was excluded by the faintness ceiling -- ambiguous, not confident"
+        # Candidates fainter than the archive's ceiling (or with no G) don't
+        # count against the winner, even much closer ones: they couldn't have
+        # been this spectrograph's target. Before 2026-12-10 they did, and
+        # on the full Gaia DR4 all_source pool -- which keeps faint/spurious
+        # detections near bright stars that DR3's catalogue had filtered out
+        # -- that blocked ~68% of the starred fallback holdings that came out
+        # 'lost' (median blocker G 20.8, 5.3 mag fainter than the real star).
+        # See module docstring point 5 for the trade-off (transients).
         return winner, "sole plausible candidate within radius"
 
     runner_up = plausible[1]
@@ -562,7 +582,7 @@ def _gaia_healpix_pool(pixels: list[int], release: str = "dr3") -> list[tuple]:
         for lo, hi in (_healpix_source_id_range(p) for p in pixels)
     )
     if release == "dr4":
-        query = GAIA_DR4_MIRROR_QUERY.format(ranges_clause=ranges_clause)
+        query = GAIA_DR4_MIRROR_QUERY.format(ranges_clause=ranges_clause, pool_filter=_dr4_pool_filter())
     else:
         query = GAIA_SOURCE_LITE_MIRROR_QUERY.format(ranges_clause=ranges_clause)
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:

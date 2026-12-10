@@ -345,6 +345,32 @@ overrides. With the DR4 pool:
   only if there is none. If it can't be registered, the record stays
   unmatched (`needs_review`, no star).
 
+**Candidate pool = DR4 `gaia_source` only (since 2026-12-10).** The mirror
+holds all ~2.8B `all_source` sources, but the fallback draws candidates only
+from those with `in_gaia_source` (~2.0B). The first `--propose-starred`
+run, on the full set, left 24.7% of starred holdings "lost" (no confident
+winner), 92% of them for stars that have a DR4 id: the extra ~800M sources
+are mostly faint or spurious detections that become rivals in a 60″
+search. On 3,000 of those "lost" holdings, the full pool resolved 0 and the
+`gaia_source` pool resolved 2,521 (84%), every one back to its existing
+star. `SHITTY_MATCH_DR4_POOL=all` restores the full set.
+
+**Too-faint candidates no longer block the winner (2026-12-10, user
+decision).** The fallback's proximity rule used to count every candidate
+within 60″, even ones fainter than the archive's faintness ceiling that can
+never win; on the DR4 pool those faint detections blocked ~68% of the
+"lost" holdings (median blocker G 20.8, 5.3 mag fainter than the real
+star). Now only candidates at or brighter than the ceiling count. On one
+fixed sample of 1,000 "lost" holdings, with this rule: full pool 46%
+resolved; `gaia_source` + any other source with G ≤ 13 75%; `gaia_source`
+only 86% (the bright non-`gaia_source` extras are mostly duplicate
+detections of the star itself, which create brightness ties). Both changes
+apply. Tracked stars are candidates regardless of the pool, and all 17.5M
+tracked stars with a DR4 id have `gaia_source` solutions, so the pool
+restriction only affects discovering untracked stars. Trade-off: a
+transient fainter than the ceiling in quiescence no longer blocks a
+brighter star further away.
+
 The pool's DR4 sources only collapse into tracked stars that have a DR4 id;
 the ~108k tracked stars without one (`no_probable_match`, `no_counterpart`)
 can still meet their DR4 counterpart as a separate, untracked candidate —

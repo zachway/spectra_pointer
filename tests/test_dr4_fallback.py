@@ -101,6 +101,24 @@ def test_untracked_dr4_source_with_dr3_counterpart_is_registered_through_dr3(dr4
     assert (gaia_dr3, gaia_dr4, status) == (DR3_OF_13, DR4_WITH_DR3, "matched")
 
 
+def test_dr4_pool_is_gaia_source_only_unless_asked(conn, monkeypatch):
+    pix = 150_000
+    lo, _ = positional_fallback._healpix_source_id_range(pix)
+    good, other = lo + 1, lo + 2
+    conn.execute("DELETE FROM gaia_dr4_source_mirror WHERE source_id IN (%s, %s)", (good, other))
+    conn.execute("INSERT INTO gaia_dr4_source_mirror VALUES (%s, 1.0, 2.0, 2017.5, 0, 0, NULL, 15.0, NULL, NULL, true), "
+                 "(%s, 1.0, 2.0, 2016.6, NULL, NULL, NULL, 19.0, NULL, NULL, false)", (good, other))
+    conn.commit()
+    try:
+        monkeypatch.delenv("SHITTY_MATCH_DR4_POOL", raising=False)
+        assert [r[0] for r in positional_fallback._gaia_healpix_pool([pix], "dr4")] == [good]
+        monkeypatch.setenv("SHITTY_MATCH_DR4_POOL", "all")
+        assert sorted(r[0] for r in positional_fallback._gaia_healpix_pool([pix], "dr4")) == [good, other]
+    finally:
+        conn.execute("DELETE FROM gaia_dr4_source_mirror WHERE source_id IN (%s, %s)", (good, other))
+        conn.commit()
+
+
 def test_release_choice(conn, monkeypatch):
     monkeypatch.delenv("SHITTY_MATCH_GAIA_RELEASE", raising=False)
     conn.execute("DELETE FROM gaia_dr4_source_mirror_load_log")
