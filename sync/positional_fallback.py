@@ -257,15 +257,27 @@ FROM gaia_source_lite_mirror
 WHERE {ranges_clause}
 """
 
-# The DR4 counterpart (docs/gaia_dr4_migration.md, step 2): every DR4 source
-# (the full all_source set), with each source's own ref_epoch -- unlike DR3,
-# it isn't one fixed epoch for all sources. Same source_id-range scan: DR4
-# source_ids encode HEALPix the same way.
+# The DR4 counterpart (docs/gaia_dr4_migration.md, step 2), with each
+# source's own ref_epoch -- unlike DR3, it isn't one fixed epoch for all
+# sources. Same source_id-range scan: DR4 source_ids encode HEALPix the same
+# way.
+#
+# Candidates are DR4's high-quality gaia_source sources only
+# (in_gaia_source), not the full ~2.8B all_source set the mirror holds: the
+# ~800M extra sources are mostly faint or spurious detections, and in a 60"
+# search they add rivals that make the brightness rules give up. Measured
+# 2026-12-10 on 3,000 starred holdings that came out 'lost' on the full
+# pool: 0 resolved with the full pool vs 2,521 (84%, all back to their own
+# star) with gaia_source only. SHITTY_MATCH_DR4_POOL=all restores the full set.
 GAIA_DR4_MIRROR_QUERY = """
 SELECT source_id, ra, dec, pmra, pmdec, phot_g_mean_mag, ref_epoch
 FROM gaia_dr4_source_mirror
-WHERE {ranges_clause}
+WHERE {pool_filter}({ranges_clause})
 """
+
+
+def _dr4_pool_filter() -> str:
+    return "" if os.environ.get("SHITTY_MATCH_DR4_POOL", "").strip().lower() == "all" else "in_gaia_source AND "
 
 # Regions in the Flatiron DR4 mirror (scripts.load_gaia_dr4_mirror): the DR4
 # pool is only used once all are loaded -- a partial mirror would silently
@@ -570,7 +582,7 @@ def _gaia_healpix_pool(pixels: list[int], release: str = "dr3") -> list[tuple]:
         for lo, hi in (_healpix_source_id_range(p) for p in pixels)
     )
     if release == "dr4":
-        query = GAIA_DR4_MIRROR_QUERY.format(ranges_clause=ranges_clause)
+        query = GAIA_DR4_MIRROR_QUERY.format(ranges_clause=ranges_clause, pool_filter=_dr4_pool_filter())
     else:
         query = GAIA_SOURCE_LITE_MIRROR_QUERY.format(ranges_clause=ranges_clause)
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
