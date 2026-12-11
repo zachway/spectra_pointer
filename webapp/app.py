@@ -3140,7 +3140,7 @@ LEADERBOARD_TEMPLATE = """
     <h1>The Spectra Pointer</h1>
     <img class="logo-placeholder" src="/static/logo.png" alt="The Spectra Pointer logo">
   </div>""" + NAV_HTML + """
-  <p class="note">Fixed 6-month periods. Each period computes two top-10 lists: most cumulative (all-time) observations, and most observations within that period alone. Any star that ever made either list gets a line below, appearing only for the periods it qualified — not dragged across the whole timeline. Only dated holdings count; DESI and SDSS-V APOGEE report no per-observation dates, so a star's true total (see Stats below) can be higher. Log scale: zero observations in a period shows as a gap, not a dip to zero.</p>
+  <p class="note">Fixed 6-month periods. Each period computes two top-10 lists: most cumulative (all-time) observations, and most observations within that period alone. Any star that ever made either list gets a line below, appearing only for the periods it qualified — not dragged across the whole timeline. Only dated holdings count; DESI and APOGEE's DR17 combined (apStar) spectra report no per-observation dates, so a star's true total (see Stats below) can be higher. Log scale: zero observations in a period shows as a gap, not a dip to zero.</p>
   <h2>Cumulative observations</h2>
   {% if cumulative_traces %}
     <div id="cumulative-plot"></div>
@@ -3276,7 +3276,7 @@ LEADERBOARD_TEMPLATE = """
       {% endfor %}
     </table>
   {% else %}
-    <p class="note">Nothing in the last {{ trending_years }} years yet — most holdings are decades-old archival spectra, and DESI/SDSS-V APOGEE carry no per-observation dates.</p>
+    <p class="note">Nothing in the last {{ trending_years }} years yet — most holdings are decades-old archival spectra, and DESI and APOGEE's DR17 combined spectra carry no per-observation dates.</p>
   {% endif %}
 
   <h3>Holdings by archive</h3>

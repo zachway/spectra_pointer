@@ -475,8 +475,31 @@ def _parse_gaia_rvs(holding: dict) -> dict:
     }
 
 
+def _parse_apogee_visit(raw: bytes) -> dict:
+    # apVisit (SDSS-V, apred 1.3, observed 2026-12-11): FLUX/ERROR/WAVELENGTH
+    # image HDUs, each (3 chips, 4096 pixels). Rows run red -> blue and
+    # wavelength descends within each chip, so each chip is flipped to
+    # ascending and the chips are emitted blue -> green -> red.
+    with fits.open(io.BytesIO(raw)) as hdul:
+        flux = np.asarray(hdul["FLUX"].data, dtype=float)
+        error = np.asarray(hdul["ERROR"].data, dtype=float)
+        wave = np.asarray(hdul["WAVELENGTH"].data, dtype=float)
+    segments = []
+    for chip in np.argsort(wave[:, 0]):
+        order = np.argsort(wave[chip])
+        label = f"APOGEE visit ({('blue', 'green', 'red')[len(segments)]} chip)"
+        segments.append(_segment(label, wave[chip][order], flux[chip][order], error[chip][order]))
+    return {
+        "wavelength_unit": "Å",
+        "flux_unit": "10⁻¹⁷ erg/s/cm²/Å",
+        "segments": segments,
+    }
+
+
 def _parse_sdss_v_apogee(holding: dict) -> dict:
     raw = _fetch_bytes(holding["archive_url"])
+    if "/apVisit-" in holding["archive_url"]:
+        return _parse_apogee_visit(raw)
     with fits.open(io.BytesIO(raw)) as hdul:
         header = hdul[1].header
         crval1, cdelt1, naxis1 = header["CRVAL1"], header["CDELT1"], header["NAXIS1"]
