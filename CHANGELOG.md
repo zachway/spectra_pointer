@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Fully reduced empirical stellar libraries, at a JOSS reviewer's request:
+  two new archives, `irtf_library` (IRTF Spectral Library and Extended IRTF
+  Library, via IRSA) and `lick_ids` (the Lick/IDS stellar library from
+  Guy Worthey's site); run
+  `db/migrations/0024_stellar_library_archives.sql` before their first
+  sync. MILES was already tracked via `svo_cab`; the ELODIE library, LickX,
+  Indo-US and sMILES are listed on /status as not yet tracked, with reasons.
+
+### Fixed
+
+- `elodie` rows are now labelled `reduced` instead of `unknown`: the OHP
+  archive only ever served pipeline-extracted spectra, never raw frames.
+  Existing rows: `python scripts/backfill_reduction_status.py elodie`.
+
 - Stellar spectra found in a registry-wide sweep of VO Simple Spectral
   Access (SSA) services (issue #223):
   - two new archives, `fai_kz` (Fesenkov Astrophysical Institute,

@@ -38,6 +38,22 @@ one relative to the actual data rows). `dataset` (always a clean 8-digit
 string, confirmed on all 35,535 rows) and `imanum` are unaffected by either
 blank-field case, so archive_obs_id/obs_date/download-URL construction stay
 reliable even on a row with a garbage or missing coordinate.
+
+reduction_status is 'reduced': the archive never served raw CCD frames.
+OHP's own "user's guide to Elodie archive data products" (obs-hp.fr/archive/
+elodie-for-dummies.shtml, read via the Wayback Machine 2026-12-11) states
+"users have no access to the original raw data" -- the archive holds the
+TACOS pipeline's extracted, wavelength-calibrated orders and re-processes
+them on the fly per request; DOWNLOAD_URL asks for the 1D product (z=s1d).
+Rows synced before this was set are relabelled by
+scripts/backfill_reduction_status.py elodie.
+
+Outage, noted 2026-12-11: atlas.obs-hp.fr now 301s to https and answers
+403 "Restricted access" for both ELODIE and SOPHIE ("Due to IT security
+vulnerabilities, the public data archive for SOPHIE and ELODIE at the OHP
+is temporarily unavailable. A new archive ... is expected to be available
+in early 2027."). Stored archive_urls are dead until then; expect new URLs
+(and a re-sync) once the replacement archive is up.
 """
 
 from __future__ import annotations
@@ -106,6 +122,7 @@ def fetch(cursor: dict) -> tuple[list[RawObservation], dict]:
                 ra=ra,
                 dec=dec,
                 raw_target_name=objname or None,
+                reduction_status="reduced",
             )
         )
 

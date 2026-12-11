@@ -66,6 +66,7 @@ from sync.archives import (
     irsa_missions,
     irtf_ishell,
     irtf_legacy,
+    irtf_library,
     irtf_spex,
     koa,
     lamost,
@@ -74,6 +75,7 @@ from sync.archives import (
     lco_floyds,
     lco_nres,
     lick,
+    lick_ids,
     mast,
     mast_jwst,
     naoj,
@@ -168,6 +170,8 @@ ARCHIVES = {
     "vizier_assocdata": vizier_assocdata.fetch,
     "fai_kz": fai_kz.fetch,
     "nova_ar": nova_ar.fetch,
+    "irtf_library": irtf_library.fetch,
+    "lick_ids": lick_ids.fetch,
 }
 
 # Archives a run with no --only (the weekly cron) leaves alone, with the
