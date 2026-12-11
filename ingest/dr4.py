@@ -14,6 +14,11 @@ turns it into a star, without ever tracking the same object twice:
   3. only a DR4 source with no DR3 counterpart becomes a DR4-only star
      (gaia_source_id NULL, dr4_match_status 'dr4_only', astrometry from the
      local gaia_dr4_source_mirror) -- db/migrations/0021_dr4_only_stars.sql.
+     Except: if any of its dr3_neighbourhood rows (probable or not) is a
+     tracked star, it isn't registered at all. That star may be this same
+     object without a DR4 id (ESA flags no probable match for many bright
+     stars, observed 2026-12-11), so a DR4-only star could track it twice.
+     The DR3 side only vetoes here; it never picks the star.
 
 The DR3 counterpart lookup reads dr3_neighbourhood from the Flatiron mirror.
 Its files are partitioned by *DR4* source_id (region = nested HEALPix cell,
@@ -52,8 +57,9 @@ RETURNING star_id
 
 
 class Dr3CounterpartLookup:
-    """DR4 source_id -> its probable DR3 counterparts, from ESA's
-    dr3_neighbourhood on the Flatiron mirror. `fetch_region(md5, rel)` can be
+    """DR4 source_id -> its probable DR3 counterparts (dr3_counterparts), or
+    every DR3 neighbour (dr3_neighbours), from ESA's dr3_neighbourhood on the
+    Flatiron mirror. `fetch_region(md5, rel)` can be
     replaced in tests; it returns (dr4 ids, dr3 ids, probable flags) arrays."""
 
     def __init__(self, base_url: str | None = None, session_factory=None, cached_files: int = DEFAULT_CACHED_FILES,
@@ -65,7 +71,7 @@ class Dr3CounterpartLookup:
         self._session_factory = session_factory or nb._http_session
         self._session = None
         self._spans = None
-        self._cache: OrderedDict[str, dict[int, list[int]]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[dict[int, list[int]], dict[int, list[int]]]] = OrderedDict()
         self._cached_files = cached_files
         self._fetch_region = fetch_region or self._download_region
 
@@ -91,21 +97,33 @@ class Dr3CounterpartLookup:
         return (np.asarray(cols["source_id"], dtype=np.int64), np.asarray(cols["dr3_source_id"], dtype=np.int64),
                 np.asarray(cols["probable_match"]))
 
-    def _probable_by_dr4(self, md5: str, rel: str) -> dict[int, list[int]]:
+    def _tables(self, md5: str, rel: str) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+        """(probable, all) DR4 id -> DR3 ids for one region file."""
         if rel in self._cache:
             self._cache.move_to_end(rel)
             return self._cache[rel]
         dr4, dr3, probable = self._fetch_region(md5, rel)
-        table: dict[int, list[int]] = {}
-        for i in np.flatnonzero(np.asarray(probable, dtype=bool)):
-            table.setdefault(int(dr4[i]), []).append(int(dr3[i]))
-        self._cache[rel] = table
+        probable = np.asarray(probable, dtype=bool)
+        prob_table: dict[int, list[int]] = {}
+        all_table: dict[int, list[int]] = {}
+        for i in range(len(dr4)):
+            all_table.setdefault(int(dr4[i]), []).append(int(dr3[i]))
+            if probable[i]:
+                prob_table.setdefault(int(dr4[i]), []).append(int(dr3[i]))
+        self._cache[rel] = (prob_table, all_table)
         while len(self._cache) > self._cached_files:
             self._cache.popitem(last=False)
-        return table
+        return self._cache[rel]
 
     def dr3_counterparts(self, dr4_ids) -> dict[int, list[int]]:
         """DR4 id -> list of probable DR3 counterpart ids (empty if none)."""
+        return self._lookup(dr4_ids, 0)
+
+    def dr3_neighbours(self, dr4_ids) -> dict[int, list[int]]:
+        """DR4 id -> every DR3 id in its dr3_neighbourhood rows, probable or not."""
+        return self._lookup(dr4_ids, 1)
+
+    def _lookup(self, dr4_ids, which_table: int) -> dict[int, list[int]]:
         ids = np.asarray(sorted(set(int(i) for i in dr4_ids)), dtype=np.int64)
         out: dict[int, list[int]] = {int(i): [] for i in ids}
         if len(ids) == 0:
@@ -115,7 +133,7 @@ class Dr3CounterpartLookup:
         which = np.searchsorted(starts, ids >> 35, side="right") - 1
         for w in np.unique(which):
             lo, hi, md5, rel = spans[w]
-            table = self._probable_by_dr4(md5, rel)
+            table = self._tables(md5, rel)[which_table]
             for i in ids[which == w]:
                 out[int(i)] = table.get(int(i), [])
         return out
@@ -167,6 +185,13 @@ def register_dr4_sources(conn: psycopg.Connection, dr4_ids, lookup: Dr3Counterpa
                 )
                 result[dr4_id] = star_id
             else:
+                neighbours = lookup.dr3_neighbours([dr4_id]).get(dr4_id, [])
+                if neighbours:
+                    cur.execute("SELECT star_id FROM stars WHERE gaia_source_id = ANY(%s) LIMIT 1", (neighbours,))
+                    if cur.fetchone() is not None:
+                        logger.debug("DR4 %d: no probable DR3 counterpart, but a DR3 neighbour is tracked; "
+                                     "not registered", dr4_id)
+                        continue
                 cur.execute(DR4_ONLY_INSERT_SQL, (dr4_id,))
                 row = cur.fetchone()
                 if row is None:  # lost a race to another registration, or not in the mirror

@@ -16,11 +16,15 @@ S4, T4, U4, N4 = BASE + 21, BASE + 22, BASE + 23, BASE + 24
 
 
 class FakeLookup:
-    def __init__(self, mapping):
+    def __init__(self, mapping, neighbours=None):
         self.mapping = mapping
+        self.neighbours = neighbours or {}
 
     def dr3_counterparts(self, ids):
         return {int(i): self.mapping.get(int(i), []) for i in ids}
+
+    def dr3_neighbours(self, ids):
+        return {int(i): self.mapping.get(int(i), []) + self.neighbours.get(int(i), []) for i in ids}
 
 
 @pytest.fixture
@@ -91,6 +95,32 @@ def test_propose_starred_records_decisions_and_changes_nothing(pconn, monkeypatc
                          "WHERE archive_code = 'unit_test' ORDER BY id").fetchall() == before
     # Resumable: a re-run finds nothing left to check.
     assert shitty_positional_match.run(pconn, only_archives=["unit_test"], propose_starred=True) == {}
+
+
+def test_dr3_only_old_star_is_validated_not_lost(pconn, monkeypatch):
+    # The holding's star has no DR4 id; its own DR4 source wins (not a tie
+    # with the DR3 star), is proposed by DR4 id, and the report's DR3 check
+    # finds it is the old star's (non-probable) DR3 neighbour.
+    from scripts import rematch_dr4
+
+    old = _star(pconn, 94, 150.0, 10.0)
+    pconn.execute("UPDATE stars SET astrometry_release = 'dr3' WHERE star_id = %s", (old,))
+    pconn.execute("INSERT INTO gaia_dr3_dr4_neighbourhood (dr3_source_id, dr4_source_id, angular_distance, "
+                  "magnitude_difference, probable_match) VALUES (%s, %s, 250, 0.02, false)", (TEST_ID_LOW + 94, N4))
+    pconn.commit()
+    h = _holding(pconn, "ps-dr3only", 150.0, 10.0, old)
+    pconn.commit()
+    monkeypatch.setattr(positional_fallback, "_gaia_healpix_pool",
+                        lambda pixels, release="dr3": [(N4, 150.0, 10.0, 0.0, 0.0, 10.0, 2017.5)])
+    try:
+        shitty_positional_match.run(pconn, only_archives=["unit_test"], propose_starred=True)
+        assert pconn.execute("SELECT outcome, new_star_id, new_dr4_source_id FROM dr4_rematch WHERE holding_id = %s "
+                             "AND population = 'shitty'", (h,)).fetchone() == ("changed", None, N4)
+        assert ("dr3 neighbour, not probable", 1) in rematch_dr4.shitty_dr3_validation(pconn)
+    finally:
+        pconn.rollback()
+        pconn.execute("DELETE FROM gaia_dr3_dr4_neighbourhood WHERE dr4_source_id = %s", (N4,))
+        pconn.commit()
 
 
 def test_propose_starred_needs_the_dr4_mirror(conn, monkeypatch):
