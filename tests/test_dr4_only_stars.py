@@ -66,9 +66,12 @@ def test_register_dr4_sources_every_path(rconn):
         (R_LO + 2, untracked_dr3, True),
         (R_LO + 4, 123, False),        # a neighbour, but not a probable match
         (R_LO + 5, 456, False),        # DR4 +5: no counterpart and not in the mirror
+        (R_LO + 6, TEST_ID_LOW + 3, False),  # DR4 +6: not probable, but its DR3 neighbour is tracked
     ])
+    rconn.execute("INSERT INTO gaia_dr4_source_mirror VALUES (%s, 3.0, 4.0, 2016.6, NULL, NULL, NULL, 9.0, NULL, NULL, true)",
+                  (R_LO + 6,))
 
-    got = dr4.register_dr4_sources(rconn, [R_LO + i for i in (1, 2, 3, 4, 5)], lookup)
+    got = dr4.register_dr4_sources(rconn, [R_LO + i for i in (1, 2, 3, 4, 5, 6)], lookup)
     rconn.commit()
 
     assert got[R_LO + 1] == _star(rconn, gaia_source_id=tracked_dr3)[0]
@@ -79,6 +82,8 @@ def test_register_dr4_sources_every_path(rconn):
     s4 = _star(rconn, gaia_dr4_source_id=R_LO + 4)
     assert got[R_LO + 4] == s4[0] and s4[1:6] == (None, R_LO + 4, "dr4_only", "dr4", 7.0)
     assert R_LO + 5 not in got
+    # Not a DR4-only star: the tracked DR3 neighbour may be this same object.
+    assert R_LO + 6 not in got and _star(rconn, gaia_dr4_source_id=R_LO + 6) is None
 
     # Registering again reuses the same stars.
     assert dr4.register_dr4_sources(rconn, [R_LO + 4, R_LO + 2], lookup) == {R_LO + 4: got[R_LO + 4],
@@ -103,4 +108,5 @@ def test_lookup_caches_region_files():
     lookup._fetch_region = lambda md5, rel: (calls.append(rel), real(md5, rel))[1]
     assert lookup.dr3_counterparts([R_LO + 1, R_LO + 9]) == {R_LO + 1: [11], R_LO + 9: []}
     lookup.dr3_counterparts([R_LO + 1])
+    assert lookup.dr3_neighbours([R_LO + 1]) == {R_LO + 1: [11]}
     assert calls == [f"data/region={REGION}/x.parquet"]

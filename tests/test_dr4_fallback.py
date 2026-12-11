@@ -22,11 +22,15 @@ NORTH_5 = 20.0 + 5.0 / 3600.0  # 5" north of the record
 
 
 class FakeLookup:
-    def __init__(self, mapping):
+    def __init__(self, mapping, neighbours=None):
         self.mapping = mapping
+        self.neighbours = neighbours or {}
 
     def dr3_counterparts(self, ids):
         return {int(i): self.mapping.get(int(i), []) for i in ids}
+
+    def dr3_neighbours(self, ids):
+        return {int(i): self.mapping.get(int(i), []) + self.neighbours.get(int(i), []) for i in ids}
 
 
 @pytest.fixture
@@ -99,6 +103,36 @@ def test_untracked_dr4_source_with_dr3_counterpart_is_registered_through_dr3(dr4
     assert counts["shitty_matched"] == 1
     gaia_dr3, gaia_dr4, status, _, _ = _holding_star(dr4conn, "dr4-3")
     assert (gaia_dr3, gaia_dr4, status) == (DR3_OF_13, DR4_WITH_DR3, "matched")
+
+
+def test_dr3_only_star_does_not_compete_with_its_own_dr4_source(dr4conn, monkeypatch):
+    # A tracked Gaia star with no DR4 id (ESA flagged no probable match) next
+    # to its own DR4 source: the DR4 match sees only the DR4 source -- not
+    # the same object twice, a 0-mag tie. The winner has no probable DR3
+    # counterpart, but its DR3 neighbour is the tracked star, so it isn't
+    # registered as a DR4-only duplicate: the holding waits for review.
+    dr4conn.execute(
+        "INSERT INTO stars (gaia_source_id, ra, dec, ref_epoch, pmra, pmdec, phot_g_mean_mag, astrometry_release, "
+        "dr4_match_status) VALUES (%s, 50.0, %s, 2016.0, 0.0, 0.0, 8.5, 'dr3', 'no_probable_match')",
+        (TRACKED_DR3, NORTH_5),
+    )
+    dr4conn.execute("INSERT INTO gaia_dr4_source_mirror VALUES (%s, 50.0, %s, 2017.5, 0, 0, NULL, 8.48, "
+                    "NULL, NULL, true)", (DR4_NEW, NORTH_5))
+    dr4conn.commit()
+    monkeypatch.setattr(positional_fallback, "Dr3CounterpartLookup",
+                        lambda: FakeLookup({}, neighbours={DR4_NEW: [TRACKED_DR3]}))
+    monkeypatch.setattr(positional_fallback, "_gaia_healpix_pool",
+                        lambda pixels, release="dr3": [(DR4_NEW, 50.0, NORTH_5, 0.0, 0.0, 8.48, 2017.5)])
+    picked = []
+    real_pick = positional_fallback.pick_best_candidate
+    monkeypatch.setattr(positional_fallback, "pick_best_candidate",
+                        lambda a, c: (picked.append(c), real_pick(a, c))[1])
+    run_shitty_positional_match(dr4conn, {"unit_test": [_record("dr4-4")]})
+    assert [(c.star_id, c.gaia_dr4_source_id) for c in picked[0]] == [(None, DR4_NEW)]
+    row = dr4conn.execute("SELECT star_id, match_status FROM spectroscopy_holdings "
+                          "WHERE archive_code = 'unit_test' AND archive_obs_id = 'dr4-4'").fetchone()
+    assert row == (None, "needs_review")
+    assert dr4conn.execute("SELECT count(*) FROM stars WHERE gaia_dr4_source_id = %s", (DR4_NEW,)).fetchone()[0] == 0
 
 
 def test_dr4_pool_is_gaia_source_only_unless_asked(conn, monkeypatch):

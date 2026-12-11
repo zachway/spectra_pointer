@@ -371,12 +371,27 @@ restriction only affects discovering untracked stars. Trade-off: a
 transient fainter than the ceiling in quiescence no longer blocks a
 brighter star further away.
 
-The pool's DR4 sources only collapse into tracked stars that have a DR4 id;
-the ~108k tracked stars without one (`no_probable_match`, `no_counterpart`)
-can still meet their DR4 counterpart as a separate, untracked candidate —
-in which case the brightness rules usually call it ambiguous rather than
-pick one. Accepted: same "tolerable imprecision" as the rest of this
-fallback.
+**The DR4 match uses DR4 data only; DR3 only validates it (2026-12-11, user
+decision).** With the DR4 pool, a tracked Gaia star with no DR4 id (the
+~108k `no_probable_match` / `no_counterpart` stars) is not a candidate:
+its astrometry is DR3, and next to its own DR4 source (in the pool,
+untracked) it was the same object twice — a 0.0-mag tie, so "lost". That
+was the main cause of the starred re-check's remaining losses: in a sample
+of 200 lost holdings, 107 were bright stars (G < 13) with
+`no_probable_match`, and for every one of 12 checked, ESA's
+`dr3_neighbourhood` has the DR4 source carrying the *same source_id*, 0.1–1″
+away and within ~0.02 mag, `in_gaia_source` true, RUWE mostly 1.0–1.5 —
+yet `probable_match` false. BSC5 stars (not Gaia data) remain candidates.
+
+DR3 then only validates: an untracked DR4 winner with no probable DR3
+counterpart is not registered as a DR4-only star if any of its
+`dr3_neighbourhood` rows (probable or not) is a tracked star — that star
+may be the same object, and a DR4-only star would track it twice. The
+holding stays `needs_review` with no star. `rematch_dr4 report` shows, for
+the propose run, how each untracked DR4 winner relates to the old star's
+DR3 id (probable / neighbour, not probable / unrelated). Whether those
+~98k stars should get a DR4 id is a separate, open decision; if it is
+made, it should rest on DR4-side evidence.
 
 ## Step 2, part 4: re-checking existing holdings against DR4
 
@@ -419,6 +434,18 @@ counterpart of a tracked DR3 star (ESA's `dr3_neighbourhood`) is proposed
 as that star. Refuses to run unless the DR4 mirror is complete; resumable;
 writes results every 50k holdings. Migration `0023_dr4_rematch_shitty.sql`
 adds the population and `new_dr4_source_id`. Expect ~5 days.
+
+Re-running after the 2026-12-11 change (DR3-only stars no longer
+candidates), with the queue stopped: delete the `shitty` rows that the
+change can affect — `outcome = 'lost'`, or an old star that is a Gaia star
+without a DR4 id — and restart; `--propose-starred` resumes on exactly the
+deleted ones:
+
+```sql
+DELETE FROM dr4_rematch d USING stars s
+WHERE d.population = 'shitty' AND s.star_id = d.old_star_id
+  AND (d.outcome = 'lost' OR (s.source_catalog = 'gaia' AND s.gaia_dr4_source_id IS NULL));
+```
 
 ## Step 2, later parts (not started)
 

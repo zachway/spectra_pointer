@@ -30,7 +30,13 @@ Subcommands:
                star gets the single star now within radius), and never to a
                holding with triage votes. --dry-run counts.
 
-  report       counts by population and outcome.
+  report       counts by population and outcome, then the DR3 validation of
+               the fallback's proposals (population 'shitty'): for a
+               'changed' holding whose DR4 winner is an untracked source,
+               how ESA's dr3_neighbourhood relates that winner to the old
+               star's DR3 id -- probable match, neighbour only, or
+               unrelated. The DR4 match is made from DR4 data alone; this is
+               only a check on it.
 
 The wide-radius fallback's 9.08M no-star holdings are re-run separately:
 scripts.shitty_positional_match --no-star-only (it uses the DR4 pool).
@@ -260,6 +266,29 @@ def report(conn: psycopg.Connection) -> list[tuple]:
         return cur.fetchall()
 
 
+SHITTY_DR3_VALIDATION_SQL = """
+SELECT relation, count(*) FROM (
+    SELECT d.holding_id,
+           CASE WHEN bool_or(n.probable_match) THEN 'dr3 probable match'
+                WHEN count(n.dr3_source_id) > 0 THEN 'dr3 neighbour, not probable'
+                ELSE 'unrelated to old star' END AS relation
+    FROM dr4_rematch d
+    JOIN stars s ON s.star_id = d.old_star_id
+    LEFT JOIN gaia_dr3_dr4_neighbourhood n
+           ON n.dr3_source_id = s.gaia_source_id AND n.dr4_source_id = d.new_dr4_source_id
+    WHERE d.population = 'shitty' AND d.outcome = 'changed' AND d.new_dr4_source_id IS NOT NULL
+    GROUP BY d.holding_id
+) x GROUP BY 1 ORDER BY 2 DESC
+"""
+
+
+def shitty_dr3_validation(conn: psycopg.Connection) -> list[tuple]:
+    """(relation, holdings): see the module docstring's `report`."""
+    with conn.cursor() as cur:
+        cur.execute(SHITTY_DR3_VALIDATION_SQL)
+        return cur.fetchall()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -292,6 +321,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for pop, outcome, n, applied in report(conn):
                 print(f"{pop:12s} {outcome:12s} {n:>12,} {applied:>12,} applied")
+            validation = shitty_dr3_validation(conn)
+            if validation:
+                print("\nshitty 'changed' to an untracked DR4 source, vs the old star's DR3 id:")
+                for relation, n in validation:
+                    print(f"  {relation:30s} {n:>12,}")
     return 0
 
 

@@ -729,6 +729,17 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                         row = star_positions[star_id]
                         gaia_source_id, source_catalog, phot_g_mean_mag = row[1], row[2], row[8]
                         dr4_id = row[9] if len(row) > 9 else None
+                        if release == "dr4" and source_catalog == "gaia" and dr4_id is None:
+                            # The DR4 match is made from DR4 sources only: a
+                            # Gaia star with no DR4 id is DR3 data, and next to
+                            # its own DR4 source (in the pool, untracked) it
+                            # would be the same object twice -- a 0-mag tie,
+                            # i.e. 'lost' (observed 2026-12-11 for bright stars
+                            # ESA's dr3_neighbourhood gave no probable match).
+                            # DR3 only validates the result afterwards
+                            # (register_dr4_sources, rematch_dr4 report).
+                            # BSC5 stars aren't Gaia data and stay candidates.
+                            continue
                         cand = Candidate(
                             star_id=star_id,
                             gaia_source_id=gaia_source_id,
