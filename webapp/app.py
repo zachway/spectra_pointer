@@ -4122,6 +4122,8 @@ ARCHIVE_HOMEPAGE_URL: dict[str, str] = {
     'Ritter Observatory (PREST)': 'https://astro1.panet.utoledo.edu/~wwritter/archive/',
     'Fesenkov Astrophysical Institute (Kazakhstan VO)': 'https://dachs.fai.kz/',
     'NOVA (Argentine Virtual Observatory)': 'http://nova.fcaglp.unlp.edu.ar/',
+    'IRTF Spectral Libraries (via IRSA)': 'https://irsa.ipac.caltech.edu/data/IRTF_Extra/SpectralLibrary/',
+    'Lick/IDS Stellar Library (Worthey)': 'http://astro.wsu.edu/worthey/html/sdr.html',
 }
 
 # Whether an archive's archive_url hands back the spectrum itself (True) or
@@ -4170,6 +4172,7 @@ ARCHIVE_URL_IS_DIRECT_DOWNLOAD: dict[str, bool | None] = {
     'salt_hrs': True, 'sdss_legacy_optical': True, 'sdss_v_apogee': True,
     'sdss_v_optical': True, 'sophie': True, 'svo_cab': True,
     'vizier_assocdata': True, 'fai_kz': True, 'nova_ar': True,
+    'irtf_library': True, 'lick_ids': True,
     '4most': False, 'aat': False, 'aat_2df': False, 'bess': False,
     'cfht_cadc': False, 'chandra': False,
     'gemini': False,
@@ -5039,6 +5042,9 @@ NOT_YET_TRACKED = [
     ("—", "Digitized plate archives, not dispersed spectra (Boyden, Harvard DASCH, Hamburg APPLAUSE, Yerkes)", "real, live, scriptable archives -- but photometric/astrometric plates or light curves, wrong data product for this project"),
     ("—", "Konkoly Observatory (Hungary)", "has a real TAP service, but it only serves Solar System small-bodies data, not stellar spectra"),
     ("—", "BOAO/KADC (Korea), Crimean Astrophysical Observatory", "archives existed but are now unreachable -- HTTP 410 Gone / site down, not just hard to find"),
+    ("—", "ELODIE library v3.1 (Prugniel & Soubiran), LickX (Worthey et al. 2014)", "per-spectrum FITS on VizieR (III/251, J/A+A/561/A36), unreachable while CDS is down; the ELODIE archive itself (elodie) is tracked, and its OHP host is offline until a replacement archive in early 2027"),
+    ("—", "Indo-US coudé feed library (Valdes et al. 2004)", "the NOIRLab host times out; the only working copy is a Google Drive folder, not a stable per-spectrum URL"),
+    ("—", "sMILES (Knowles et al. 2021)", "semi-empirical: MILES stars corrected with theoretical differential spectra, not observations (MILES itself is tracked via svo_cab)"),
     ("—", "Tartu Observatory (Estonia), Girawali Observatory/IGO (India)", "inconclusive -- site unreachable during checks, not fully ruled out; worth a retry later"),
 ]
 
@@ -6046,6 +6052,9 @@ _ARCHIVE_URL_ALLOWED_HOSTS = {
     # 2026-10-08: fai_kz, nova_ar, and svo_cab's GAUDI rows (whose links
     # carry an explicit :80).
     "dachs.fai.kz", "nova.fcaglp.unlp.edu.ar", "sdc.cab.inta-csic.es:80",
+    # 2026-12-11: lick_ids (Worthey's Lick/IDS FITS files; irtf_library is
+    # already covered by irsa.ipac.caltech.edu above).
+    "astro.wsu.edu",
 }
 
 _FITS_BLOCK_SIZE = 2880  # FITS header cards come in fixed 80-char x 36-card blocks

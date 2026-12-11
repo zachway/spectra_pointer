@@ -215,6 +215,24 @@ def backfill_survey_reduced(conn: psycopg.Connection) -> None:
     logger.info("%s: %d rows set to 'reduced'", ", ".join(archive_codes), n)
 
 
+def backfill_elodie(conn: psycopg.Connection) -> None:
+    """elodie: every row is a reduced spectrum -- the OHP archive only ever
+    served TACOS-extracted, wavelength-calibrated spectra ("users have no
+    access to the original raw data", OHP's own archive guide; see
+    sync/archives/elodie.py). elodie.py now sets 'reduced', but its cursor
+    makes fetch() a no-op after the first pull, so existing rows (all of
+    them, synced once) need this one UPDATE. Pure in-database, no network
+    calls -- runs fine while the OHP archive itself is offline."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE spectroscopy_holdings SET reduction_status = 'reduced', updated_at = now() "
+            "WHERE archive_code = 'elodie' AND reduction_status = 'unknown'"
+        )
+        n = cur.rowcount
+    conn.commit()
+    logger.info("elodie: %d rows set to 'reduced'", n)
+
+
 def backfill_noirlab(conn: psycopg.Connection) -> None:
     """noirlab.py's own query hardcodes proc_type='raw', so every row it has
     ever returned is an unreduced exposure by construction -- no TAP query
@@ -494,6 +512,7 @@ ARCHIVE_BACKFILLS = {
     "desi": backfill_survey_reduced,
     "galah": backfill_survey_reduced,
     "rave": backfill_survey_reduced,
+    "elodie": backfill_elodie,
     # Expensive, roughly cheapest-to-slowest.
     "mast_jwst": backfill_mast_jwst,
     "dao": backfill_dao,

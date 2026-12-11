@@ -200,7 +200,7 @@ DEFAULT_FAINTNESS_CEILING_MAG = 18.0
 # match these rows against the placeholder default. Naming an archive
 # explicitly (--only) still runs it. Remove an archive from here in the same
 # change that adds its ceiling.
-CEILING_PENDING_ARCHIVES: frozenset[str] = frozenset({"aat", "aat_2df"})
+CEILING_PENDING_ARCHIVES: frozenset[str] = frozenset({"aat", "aat_2df", "irtf_library", "lick_ids"})
 
 # HEALPix level (nested scheme) used to bucket both our own pending records
 # and Gaia's own source_id-encoded pixel index -- see module docstring for
