@@ -435,6 +435,12 @@ as that star. Refuses to run unless the DR4 mirror is complete; resumable;
 writes results every 50k holdings. Migration `0023_dr4_rematch_shitty.sql`
 adds the population and `new_dr4_source_id`. Expect ~5 days.
 
+Memory: the DR3-neighbour lookup caches 32 region files as sorted arrays
+(~17 MB per 1M-row region). Until 2026-12-12 it cached them as dicts of
+Python ints, and the starred run grew to 12.4 GB; at 20:18 on 2026-12-11
+the kernel OOM-killed a website export (22 GB) running beside it. Check
+`free -g` before starting an export next to a fallback run.
+
 Re-running after the 2026-12-11 change (DR3-only stars no longer
 candidates), with the queue stopped: delete the `shitty` rows that the
 change can affect — `outcome = 'lost'`, or an old star that is a Gaia star
