@@ -1375,6 +1375,30 @@ def _atomic_copy(con: duckdb.DuckDBPyConnection, select_sql: str, path: str) -> 
     os.rename(tmp_path, path)
 
 
+def duckdb_memory_limit(meminfo_path: str = "/proc/meminfo") -> str | None:
+    """DuckDB's own default memory_limit is 80% of *total* RAM (24.9 GiB on
+    morgan), which assumes nothing else needs memory. Observed 2026-12-11:
+    the export reached ~22GB during the spectroscopy_holdings ORDER BY sort
+    while the DR4 fallback job held ~12.8GB, and the kernel OOM-killed it
+    partway through, leaving stars.parquet/archives.parquet newer than the
+    rest of the snapshot. Capping at half of what is actually free at start
+    makes the sort spill to temp_directory instead.
+    EXPORT_DUCKDB_MEMORY_LIMIT (e.g. "8GB") overrides; None (no /proc/meminfo,
+    e.g. macOS) keeps DuckDB's default."""
+    override = os.environ.get("EXPORT_DUCKDB_MEMORY_LIMIT")
+    if override:
+        return override
+    try:
+        with open(meminfo_path) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    available_mb = int(line.split()[1]) // 1024
+                    return f"{max(available_mb // 2, 2048)}MB"
+    except OSError:
+        pass
+    return None
+
+
 def export_tables(database_url: str, out_dir: str) -> None:
     con = duckdb.connect()
     # An in-memory connection has no temp_directory by default, so DuckDB
@@ -1390,6 +1414,10 @@ def export_tables(database_url: str, out_dir: str) -> None:
     spill_dir = tempfile.mkdtemp(prefix=".duckdb_export_spill_", dir=out_dir)
     try:
         con.execute(f"SET temp_directory = '{spill_dir}'")
+        memory_limit = duckdb_memory_limit()
+        if memory_limit:
+            con.execute(f"SET memory_limit = '{memory_limit}'")
+        logger.info("duckdb memory_limit: %s", con.execute("SELECT current_setting('memory_limit')").fetchone()[0])
         con.execute("INSTALL postgres")
         con.execute("LOAD postgres")
         con.execute(f"ATTACH '{database_url}' AS pg (TYPE postgres, READ_ONLY)")
