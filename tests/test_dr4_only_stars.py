@@ -110,3 +110,12 @@ def test_lookup_caches_region_files():
     lookup.dr3_counterparts([R_LO + 1])
     assert lookup.dr3_neighbours([R_LO + 1]) == {R_LO + 1: [11]}
     assert calls == [f"data/region={REGION}/x.parquet"]
+
+
+def test_lookup_unsorted_rows_with_several_neighbours():
+    lookup = FakeLookup([(R_LO + 3, 31, False), (R_LO + 1, 11, True), (R_LO + 3, 32, True),
+                         (R_LO + 1, 12, False), (R_LO + 2, 21, False)])
+    assert lookup.dr3_counterparts([R_LO + 1, R_LO + 2, R_LO + 3, R_LO + 4]) == {
+        R_LO + 1: [11], R_LO + 2: [], R_LO + 3: [32], R_LO + 4: []}
+    assert lookup.dr3_neighbours([R_LO + 1, R_LO + 2, R_LO + 3]) == {
+        R_LO + 1: [11, 12], R_LO + 2: [21], R_LO + 3: [31, 32]}

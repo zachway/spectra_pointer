@@ -71,7 +71,7 @@ class Dr3CounterpartLookup:
         self._session_factory = session_factory or nb._http_session
         self._session = None
         self._spans = None
-        self._cache: OrderedDict[str, tuple[dict[int, list[int]], dict[int, list[int]]]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
         self._cached_files = cached_files
         self._fetch_region = fetch_region or self._download_region
 
@@ -97,33 +97,32 @@ class Dr3CounterpartLookup:
         return (np.asarray(cols["source_id"], dtype=np.int64), np.asarray(cols["dr3_source_id"], dtype=np.int64),
                 np.asarray(cols["probable_match"]))
 
-    def _tables(self, md5: str, rel: str) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
-        """(probable, all) DR4 id -> DR3 ids for one region file."""
+    def _tables(self, md5: str, rel: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One region file's rows as (dr4, dr3, probable) arrays sorted by DR4
+        id. Plain arrays, not dicts of Python ints: a region holds ~1M rows,
+        and dicts for 32 cached files grew a --propose-starred run to 12 GB
+        (2026-12-12), which got an export on morgan OOM-killed beside it."""
         if rel in self._cache:
             self._cache.move_to_end(rel)
             return self._cache[rel]
         dr4, dr3, probable = self._fetch_region(md5, rel)
-        probable = np.asarray(probable, dtype=bool)
-        prob_table: dict[int, list[int]] = {}
-        all_table: dict[int, list[int]] = {}
-        for i in range(len(dr4)):
-            all_table.setdefault(int(dr4[i]), []).append(int(dr3[i]))
-            if probable[i]:
-                prob_table.setdefault(int(dr4[i]), []).append(int(dr3[i]))
-        self._cache[rel] = (prob_table, all_table)
+        dr4 = np.asarray(dr4, dtype=np.int64)
+        order = np.argsort(dr4, kind="stable")
+        self._cache[rel] = (dr4[order], np.asarray(dr3, dtype=np.int64)[order],
+                            np.asarray(probable, dtype=bool)[order])
         while len(self._cache) > self._cached_files:
             self._cache.popitem(last=False)
         return self._cache[rel]
 
     def dr3_counterparts(self, dr4_ids) -> dict[int, list[int]]:
         """DR4 id -> list of probable DR3 counterpart ids (empty if none)."""
-        return self._lookup(dr4_ids, 0)
+        return self._lookup(dr4_ids, probable_only=True)
 
     def dr3_neighbours(self, dr4_ids) -> dict[int, list[int]]:
         """DR4 id -> every DR3 id in its dr3_neighbourhood rows, probable or not."""
-        return self._lookup(dr4_ids, 1)
+        return self._lookup(dr4_ids, probable_only=False)
 
-    def _lookup(self, dr4_ids, which_table: int) -> dict[int, list[int]]:
+    def _lookup(self, dr4_ids, probable_only: bool) -> dict[int, list[int]]:
         ids = np.asarray(sorted(set(int(i) for i in dr4_ids)), dtype=np.int64)
         out: dict[int, list[int]] = {int(i): [] for i in ids}
         if len(ids) == 0:
@@ -133,9 +132,13 @@ class Dr3CounterpartLookup:
         which = np.searchsorted(starts, ids >> 35, side="right") - 1
         for w in np.unique(which):
             lo, hi, md5, rel = spans[w]
-            table = self._tables(md5, rel)[which_table]
-            for i in ids[which == w]:
-                out[int(i)] = table.get(int(i), [])
+            dr4, dr3, probable = self._tables(md5, rel)
+            mine = ids[which == w]
+            left = np.searchsorted(dr4, mine, side="left")
+            right = np.searchsorted(dr4, mine, side="right")
+            for i, a, b in zip(mine, left, right):
+                keep = probable[a:b] if probable_only else slice(None)
+                out[int(i)] = [int(d) for d in dr3[a:b][keep]]
         return out
 
 
