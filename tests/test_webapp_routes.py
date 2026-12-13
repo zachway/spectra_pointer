@@ -212,6 +212,15 @@ def test_citation_page_renders(client):
     assert "10.5281/zenodo.22698835" in resp.get_data(as_text=True)
 
 
+@pytest.mark.parametrize("path", ["/citation", "/info", "/status"])
+def test_job_hunt_note_links_to_homepage(client, path):
+    # The note lives in the shared FOOTER_HTML; the subpath link rewriter
+    # must leave the absolute https:// URL untouched.
+    body = client.get(path, headers={"X-Forwarded-Prefix": "/spectra"}).get_data(as_text=True)
+    assert "I'm on the job hunt! See more of my work here:" in body
+    assert 'href="https://zachway.github.io"' in body
+
+
 def test_status_page_lists_test_archive_with_correct_total(client):
     resp = client.get("/status")
     assert resp.status_code == 200
