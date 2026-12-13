@@ -982,6 +982,8 @@ FOOTER_HTML = """
   <footer class="site-footer">
     <img class="gsu-logo" src="/static/gsu_logo.jpg" alt="Georgia State University logo">
     <p>Hosted by Georgia State University</p>
+    <p class="job-hunt-note">I'm on the job hunt! See more of my work here:
+      <a href="https://zachway.github.io" target="_blank" rel="noopener">zachway.github.io</a></p>
   </footer>
 """
 
@@ -1042,6 +1044,11 @@ SHARED_STYLE = """
                     margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #000;
                     text-align: center; font-size: 0.85rem; }
     .site-footer .gsu-logo { height: 90px; width: auto; }
+    .job-hunt-note { margin: 0.5rem 0 0; font-size: 0.8rem; }
+    @media (min-width: 1400px) {
+      .job-hunt-note { position: fixed; left: 0.75rem; bottom: 0.75rem; max-width: 220px; margin: 0;
+                       padding: 0.4rem 0.6rem; border: 1px solid #000; background: #fff; text-align: left; z-index: 1000; }
+    }
 """
 
 PAGE_TEMPLATE = """
