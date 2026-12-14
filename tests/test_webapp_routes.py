@@ -742,3 +742,68 @@ def test_simbad_link_falls_back_to_cds_when_nothing_answers(monkeypatch, webapp_
     assert webapp_module._simbad_coord_url(1.5, -2.5) == (
         "https://simbad.cds.unistra.fr/simbad/sim-coo?Coord=1.5+-2.5&Radius=2&Radius.unit=arcmin"
     )
+
+
+@pytest.mark.parametrize("ra_text, expected", [
+    ("10.68458", 10.68458),          # bare number stays decimal degrees
+    ("00:42:44.30", 10.684583),      # colon-separated hours
+    ("00 42 44.30", 10.684583),      # space-separated hours
+    ("0h42m44.3s", 10.684583),
+    ("10d41m04.5s", 10.684583),      # an explicit unit wins over the hours default
+])
+def test_parse_coord_ra_forms(webapp_module, ra_text, expected):
+    assert webapp_module._parse_coord(ra_text, is_ra=True) == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("dec_text, expected", [
+    ("41.26906", 41.26906),
+    ("+41:16:08.6", 41.269056),
+    ("41 16 08.6", 41.269056),
+    ("-00:30:00", -0.5),             # the sign survives a zero degrees field
+    ("-0d30m", -0.5),
+])
+def test_parse_coord_dec_forms(webapp_module, dec_text, expected):
+    assert webapp_module._parse_coord(dec_text, is_ra=False) == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "12:xx:00"])
+def test_parse_coord_rejects_garbage(webapp_module, bad):
+    with pytest.raises(ValueError):
+        webapp_module._parse_coord(bad, is_ra=True)
+
+
+def test_sexagesimal_formatters(webapp_module):
+    assert webapp_module._ra_hms(10.684583) == "00:42:44.30"
+    assert webapp_module._ra_hms(-0.001) == webapp_module._ra_hms(359.999)
+    assert webapp_module._dec_dms(41.269056) == "+41:16:08.6"
+    assert webapp_module._dec_dms(-0.5) == "-00:30:00.0"
+    assert webapp_module._ra_hms(None) == "" and webapp_module._dec_dms(None) == ""
+
+
+def test_radial_search_accepts_sexagesimal(client):
+    decimal = client.get("/?ra=10.68458&dec=41.26906&radius=1&mode=radius").get_data(as_text=True)
+    sexa = client.get("/?ra=00%3A42%3A44.30&dec=%2B41%3A16%3A08.6&radius=1&mode=radius").get_data(as_text=True)
+    assert "TEST STAR ONE" in decimal and "TEST STAR ONE" in sexa
+    # The summary names the centre both ways; the CSV link carries the
+    # sexagesimal text URL-encoded (a raw "+" would read back as a space).
+    assert "(00:42:44.30, +41:16:08.6)" in sexa
+    assert "ra=00%3A42%3A44.30&amp;dec=%2B41%3A16%3A08.6" in sexa
+    csv_body = client.get("/?ra=00%3A42%3A44.30&dec=%2B41%3A16%3A08.6&radius=1&format=csv").get_data(as_text=True)
+    assert "TEST STAR ONE" in csv_body or str(WEBAPP_TEST_STAR_1) in csv_body
+
+
+def test_radial_search_table_carries_both_coordinate_formats(client):
+    body = client.get("/?ra=10.68458&dec=41.26906&radius=1&mode=radius").get_data(as_text=True)
+    assert 'class="c-deg">10.68458<' in body
+    assert 'class="c-sex">00:42:44.30<' in body
+    assert "setCoordFormat('sexagesimal')" in body
+
+
+def test_radial_search_rejects_unparseable_coordinates(client):
+    body = client.get("/?ra=nonsense&dec=41&radius=1&mode=radius").get_data(as_text=True)
+    assert "RA and Dec must be decimal degrees or sexagesimal" in body
+
+
+def test_star_page_shows_sexagesimal_position(client):
+    body = client.get(f"/?q={WEBAPP_TEST_STAR_1}&dr=dr3").get_data(as_text=True)
+    assert "(00:42:44.30, +41:16:08.6)" in body

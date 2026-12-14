@@ -61,7 +61,7 @@ import numpy as np
 import paramiko
 import requests
 import skyplothelper.plotly as sph_plotly
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import Angle, SkyCoord
 from flask import Flask, Response, abort, redirect, render_template_string, request, stream_with_context
 from pyvo.dal.exceptions import DALServiceError
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -126,6 +126,45 @@ def _simbad_web_url(path: str, query: str) -> str:
 
 
 app.jinja_env.globals["simbad_web_url"] = _simbad_web_url
+
+
+def _parse_coord(text: str, is_ra: bool) -> float:
+    """A radial-search RA or Dec box -> degrees. A bare number is decimal
+    degrees (unchanged from before sexagesimal input was accepted, so old
+    links and bookmarks keep working). Anything else is read by astropy as
+    sexagesimal -- "12:34:56.7", "12 34 56.7", "12h34m56.7s" for RA (hours
+    by default), "-05:06:07", "-05 06 07", "-5d06m07s" for Dec. An explicit
+    unit in the string wins, so "188d30m" in the RA box is degrees.
+    Raises ValueError on anything unparseable."""
+    text = text.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    if not text:
+        raise ValueError("empty coordinate")
+    try:
+        return Angle(text, unit=u.hourangle if is_ra else u.deg).deg
+    except Exception as e:  # astropy raises several types for bad strings
+        raise ValueError(str(e)) from e
+
+
+def _ra_hms(ra_deg) -> str:
+    """Degrees -> "hh:mm:ss.ss" (empty string for a missing value)."""
+    if ra_deg is None:
+        return ""
+    return Angle(float(ra_deg) % 360.0, unit=u.deg).to_string(unit=u.hourangle, sep=":", precision=2, pad=True)
+
+
+def _dec_dms(dec_deg) -> str:
+    """Degrees -> "+dd:mm:ss.s" (empty string for a missing value)."""
+    if dec_deg is None:
+        return ""
+    return Angle(float(dec_deg), unit=u.deg).to_string(unit=u.deg, sep=":", precision=1, pad=True, alwayssign=True)
+
+
+app.jinja_env.filters["ra_hms"] = _ra_hms
+app.jinja_env.filters["dec_dms"] = _dec_dms
 
 # ProxyFix (above) only fixes up SCRIPT_NAME/url_for() -- but every nav
 # link, form action, and JS fetch() in this app's hand-written HTML is a
@@ -759,10 +798,12 @@ RADIAL_SEARCH_UNMATCHED_TIMEOUT_SECONDS = 120.0
 def _radial_search(ra_str: str, dec_str: str, radius_str: str, export_csv: bool, adv_filters: dict | None,
                     search_unmatched: bool = False):
     try:
-        ra_val = float(ra_str) % 360.0
-        dec_val = float(dec_str)
+        ra_val = _parse_coord(ra_str, is_ra=True) % 360.0
+        dec_val = _parse_coord(dec_str, is_ra=False)
     except ValueError:
-        return _render_radial(ra_str, dec_str, radius_str, radial_error="RA and Dec must be decimal degrees.",
+        return _render_radial(ra_str, dec_str, radius_str,
+                               radial_error="RA and Dec must be decimal degrees or sexagesimal "
+                                            "(e.g. 12:34:56.7 and -05:06:07; RA in hours).",
                                search_unmatched=search_unmatched)
     if not (-90.0 <= dec_val <= 90.0):
         return _render_radial(ra_str, dec_str, radius_str, radial_error="Dec must be between -90 and 90 degrees.",
@@ -834,7 +875,7 @@ def _radial_search(ra_str: str, dec_str: str, radius_str: str, export_csv: bool,
 
     return _render_radial(
         ra_str, dec_str, str(radius_arcmin), radial_results=rows, radius_display=radius_arcmin,
-        adv_active=bool(adv_filters),
+        adv_active=bool(adv_filters), center=(ra_val, dec_val),
     )
 
 
@@ -945,12 +986,12 @@ def _radial_search_unmatched(ra_val: float, dec_val: float, radius_deg: float, r
 
     return _render_radial(
         ra_str, dec_str, str(radius_arcmin), radial_results=rows, radius_display=radius_arcmin,
-        search_unmatched=True,
+        search_unmatched=True, center=(ra_val, dec_val),
     )
 
 
 def _render_radial(ra_str, dec_str, radius_str, radial_error=None, radial_results=None, radius_display=None,
-                    adv_active=False, search_unmatched=False):
+                    adv_active=False, search_unmatched=False, center=None):
     return render_template_string(
         PAGE_TEMPLATE, query=None, star=None, holdings=None, wavelength_chart=None,
         error=None, resolved_source_id=None,
@@ -958,7 +999,7 @@ def _render_radial(ra_str, dec_str, radius_str, radial_error=None, radial_result
         batch_error=None, batch_note=None, batch_results=None,
         active_tab="search", active_search_tab="star",
         ra=ra_str, dec=dec_str, radius=radius_str,
-        radial_searched=True, radial_error=radial_error, radial_results=radial_results,
+        radial_searched=True, radial_error=radial_error, radial_results=radial_results, radial_center=center,
         radius_display=radius_display if radius_display is not None else radius_str,
         adv_active=adv_active,
         search_unmatched=search_unmatched,
@@ -1068,7 +1109,35 @@ PAGE_TEMPLATE = """
     #spectrum-epoch-select { flex: 1 1 160px; }
     #spectrum-viewer-plot { width: 100%; }
     #spectrum-viewer-note:empty { display: none; }
+    /* Table coordinates carry both formats; .sexagesimal on <html> (set by
+       the toggle, remembered per browser) picks which one shows. */
+    .c-sex { display: none; }
+    html.sexagesimal .c-sex { display: inline; }
+    html.sexagesimal .c-deg { display: none; }
+    .coord-toggle { font-size: 0.85em; }
+    .coord-toggle a[aria-pressed="true"] { font-weight: bold; text-decoration: none; color: inherit; }
   </style>
+  <script>
+    try { if (localStorage.getItem('coordFormat') === 'sexagesimal') document.documentElement.classList.add('sexagesimal'); } catch (e) {}
+    function setCoordFormat(fmt) {
+      document.documentElement.classList.toggle('sexagesimal', fmt === 'sexagesimal');
+      try { localStorage.setItem('coordFormat', fmt); } catch (e) {}
+      document.querySelectorAll('.coord-toggle a').forEach(function(a) {
+        a.setAttribute('aria-pressed', a.dataset.fmt === fmt ? 'true' : 'false');
+      });
+      return false;
+    }
+    document.addEventListener('DOMContentLoaded', function() {
+      setCoordFormat(document.documentElement.classList.contains('sexagesimal') ? 'sexagesimal' : 'degrees');
+    });
+  </script>
+  {% macro coord_toggle() -%}
+  <span class="coord-toggle">Coordinates:
+    <a href="#" data-fmt="degrees" onclick="return setCoordFormat('degrees')">degrees</a> |
+    <a href="#" data-fmt="sexagesimal" onclick="return setCoordFormat('sexagesimal')">sexagesimal</a></span>
+  {%- endmacro %}
+  {% macro ra_cell(v) %}<span class="c-deg">{{ "%.5f"|format(v) }}</span><span class="c-sex">{{ v|ra_hms }}</span>{% endmacro %}
+  {% macro dec_cell(v) %}<span class="c-deg">{{ "%.5f"|format(v) }}</span><span class="c-sex">{{ v|dec_dms }}</span>{% endmacro %}
   {% if wavelength_chart %}<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>{% endif %}
 </head>
 <body>
@@ -1175,8 +1244,8 @@ PAGE_TEMPLATE = """
 
     <p class="note">Or search by sky position:</p>
     <div class="radial-form">
-      <input type="text" name="ra" placeholder="RA (deg)" value="{{ ra or '' }}" size="10">
-      <input type="text" name="dec" placeholder="Dec (deg)" value="{{ dec or '' }}" size="10">
+      <input type="text" name="ra" placeholder="RA (deg or hh:mm:ss)" title="Decimal degrees, or sexagesimal hours: 12:34:56.7, 12 34 56.7 or 12h34m56.7s" value="{{ ra or '' }}" size="18">
+      <input type="text" name="dec" placeholder="Dec (deg or &plusmn;dd:mm:ss)" title="Decimal degrees, or sexagesimal: -05:06:07, -05 06 07 or -5d06m07s" value="{{ dec or '' }}" size="18">
       <input type="text" name="radius" placeholder="Radius (arcmin, default {{ '%g'|format(5) }})" value="{{ radius or '' }}" size="20">
       <button type="submit" name="mode" value="radius">Search radius</button>
       <label class="unmatched-toggle">
@@ -1220,10 +1289,11 @@ PAGE_TEMPLATE = """
     {% if radial_error %}
       <p class="error">Error: {{ radial_error }}</p>
     {% else %}
-      <p>{{ radial_results|length }} {{ "record" if search_unmatched else "star" }}{{ "s" if radial_results|length != 1 else "" }} found within {{ '%g'|format(radius_display|float) }}&#39; of RA {{ ra }}, Dec {{ dec }}{% if adv_active %} matching the advanced search filters{% endif %}.
-        {% if radial_results %} <a href="?ra={{ ra }}&amp;dec={{ dec }}&amp;radius={{ radius_display }}{% if search_unmatched %}&amp;search_unmatched=1{% endif %}{% if adv_active %}&amp;{{ adv_query }}{% endif %}&amp;format=csv">Download as CSV</a>{% endif %}
+      <p>{{ radial_results|length }} {{ "record" if search_unmatched else "star" }}{{ "s" if radial_results|length != 1 else "" }} found within {{ '%g'|format(radius_display|float) }}&#39; of {% if radial_center %}RA {{ "%.5f"|format(radial_center[0]) }}, Dec {{ "%.5f"|format(radial_center[1]) }} ({{ radial_center[0]|ra_hms }}, {{ radial_center[1]|dec_dms }}){% else %}RA {{ ra }}, Dec {{ dec }}{% endif %}{% if adv_active %} matching the advanced search filters{% endif %}.
+        {% if radial_results %} <a href="?ra={{ ra|urlencode }}&amp;dec={{ dec|urlencode }}&amp;radius={{ radius_display }}{% if search_unmatched %}&amp;search_unmatched=1{% endif %}{% if adv_active %}&amp;{{ adv_query }}{% endif %}&amp;format=csv">Download as CSV</a>{% endif %}
       </p>
       {% if radial_results %}
+      <p>{{ coord_toggle() }}</p>
       <table{% if search_unmatched %} class="compact"{% endif %}>
         {% if search_unmatched %}
         <tr><th>Archive</th><th>Reported name</th><th>RA</th><th>Dec</th><th>Separation</th><th>Status</th><th title="The archive's own proposal/programme identifier for this observation, where the archive reports one">Program</th><th title="yes: the link downloads the spectrum file itself; no: it opens a page on the archive's site you have to go through first">Direct download</th><th>Link</th></tr>
@@ -1231,8 +1301,8 @@ PAGE_TEMPLATE = """
         <tr>
           <td>{{ r.archive_display_name }}</td>
           <td>{{ r.raw_target_name or "—" }}</td>
-          <td>{{ "%.5f"|format(r.raw_ra) }}</td>
-          <td>{{ "%.5f"|format(r.raw_dec) }}</td>
+          <td>{{ ra_cell(r.raw_ra) }}</td>
+          <td>{{ dec_cell(r.raw_dec) }}</td>
           <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
           <td>{{ r.match_status }}</td>
           <td>{{ r.program_id or "—" }}</td>
@@ -1245,8 +1315,8 @@ PAGE_TEMPLATE = """
         {% for r in radial_results %}
         <tr>
           <td><a href="?{{ r.search_q }}">{{ r.known_as }}</a></td>
-          <td>{{ "%.5f"|format(r.ra) }}</td>
-          <td>{{ "%.5f"|format(r.dec) }}</td>
+          <td>{{ ra_cell(r.ra) }}</td>
+          <td>{{ dec_cell(r.dec) }}</td>
           <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
           <td>{{ r.phot_g_mean_mag if r.phot_g_mean_mag is not none else "—" }}</td>
           {% if adv_active %}<td>{{ r.adv_matches|join(", ") }}</td>{% endif %}
@@ -1269,6 +1339,7 @@ PAGE_TEMPLATE = """
     <p class="error">Error: {{ error }}</p>
     {% if error_ra is not none and error_dec is not none %}
     <p>Gaia DR3 position: RA {{ "%.5f"|format(error_ra) }}, Dec {{ "%.5f"|format(error_dec) }}
+      ({{ error_ra|ra_hms }}, {{ error_dec|dec_dms }})
       &middot; <a href="/?ra={{ "%.6f"|format(error_ra) }}&amp;dec={{ "%.6f"|format(error_dec) }}&amp;mode=radius">search this position</a></p>
     {% endif %}
   {% endif %}
@@ -1301,6 +1372,7 @@ PAGE_TEMPLATE = """
       {% endif %}
       <dt>ESASky</dt><dd><a href="https://sky.esa.int/esasky/?target={{ "%.6f"|format(star.ra) }}%20{{ "%.6f"|format(star.dec) }}&amp;fov=0.2&amp;hips=DSS2+color&amp;cooframe=J2000&amp;sci=true&amp;lang=en" target="_blank" rel="noopener">open</a></dd>
       <dt>RA, Dec</dt><dd>{{ "%.6f"|format(star.ra) }}, {{ "%.6f"|format(star.dec) }}
+        ({{ star.ra|ra_hms }}, {{ star.dec|dec_dms }})
         {%- if star.astrometry_release in ("dr3", "dr4") and star.ref_epoch is not none %}
         <span class="note">(Gaia {{ star.astrometry_release | upper }}, epoch J{{ "%.1f"|format(star.ref_epoch) }})</span>
         {%- endif %}</dd>
@@ -1924,6 +1996,7 @@ PAGE_TEMPLATE = """
       <p>No results on this page. <a href="/overlap?{{ qs }}">Back to the first page</a>.</p>
     {% endif %}
     {% if r.rows %}
+    <p>{{ coord_toggle() }}</p>
     <table>
       <tr><th>Star</th><th>source_id</th><th>RA</th><th>Dec</th><th>G</th>
         {% if r.match == "pairs" and r.sides|length > 2 %}<th>In</th>{% endif %}
@@ -1932,8 +2005,8 @@ PAGE_TEMPLATE = """
       <tr>
         <td><a href="/?{{ row.search_q }}">{{ row.known_as }}</a></td>
         <td>{{ row.gaia_source_id if row.gaia_source_id is not none else "—" }}</td>
-        <td>{{ "%.5f"|format(row.ra) }}</td>
-        <td>{{ "%.5f"|format(row.dec) }}</td>
+        <td>{{ ra_cell(row.ra) }}</td>
+        <td>{{ dec_cell(row.dec) }}</td>
         <td>{{ "%.2f"|format(row.phot_g_mean_mag) if row.phot_g_mean_mag is not none else "—" }}</td>
         {% if r.match == "pairs" and r.sides|length > 2 %}<td>{{ row.n_sides }} of {{ r.sides|length }}</td>{% endif %}
         {% for n in row.counts %}<td>{{ "{:,}".format(n) if n else "—" }}</td>{% endfor %}
