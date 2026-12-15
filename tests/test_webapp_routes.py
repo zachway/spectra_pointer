@@ -1,4 +1,5 @@
 import io
+import re
 
 import pytest
 
@@ -219,6 +220,22 @@ def test_job_hunt_note_links_to_homepage(client, path):
     body = client.get(path, headers={"X-Forwarded-Prefix": "/spectra"}).get_data(as_text=True)
     assert "I'm on the job hunt! See more of my work here:" in body
     assert 'href="https://zachway.github.io"' in body
+
+
+def test_search_page_shows_bulk_download_size(client, webapp_module, monkeypatch):
+    monkeypatch.setattr(webapp_module, "_data_size_cache", {"at": 0.0, "label": None})
+    body = client.get("/").get_data(as_text=True)
+    assert "Please don't hammer this page with AI queries." in body
+    assert 'href="https://astro.gsu.edu/~way/spectra_data/"' in body
+    assert re.search(r"\(totaling \d+\.\d GB\)", body)
+
+
+def test_bulk_download_size_omitted_without_local_dir(client, webapp_module, monkeypatch):
+    monkeypatch.setattr(webapp_module, "_data_size_cache", {"at": 0.0, "label": None})
+    monkeypatch.delenv("SPECTRA_DATA_DIR")
+    body = client.get("/").get_data(as_text=True)
+    assert "All of the data can be downloaded <a" in body
+    assert "totaling" not in body
 
 
 def test_status_page_lists_test_archive_with_correct_total(client):

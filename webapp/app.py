@@ -318,6 +318,44 @@ def _resolve_data_source() -> str:
     )
 
 
+_DATA_SIZE_TTL_S = 3600
+_data_size_cache = {"at": 0.0, "label": None}
+
+
+def data_download_size():
+    """Total size of the export directory as e.g. "6.0 GB", or None.
+
+    Shown next to the bulk-download link on the search page. Summed from
+    SPECTRA_DATA_DIR (a few dozen files, so a stat walk is cheap) and cached
+    for an hour so it follows the weekly export without a redeploy. None
+    under SPECTRA_DATA_URL or if the directory can't be read -- the template
+    then just omits the size.
+    """
+    now = time.time()
+    if now - _data_size_cache["at"] < _DATA_SIZE_TTL_S:
+        return _data_size_cache["label"]
+    label = None
+    local_dir = os.environ.get("SPECTRA_DATA_DIR")
+    if local_dir and not os.environ.get("SPECTRA_DATA_URL"):
+        try:
+            total = 0
+            for root, _dirs, files in os.walk(local_dir):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass  # file swapped out mid-export
+            if total:
+                label = f"{total / 1e9:.1f} GB"
+        except OSError:
+            label = None
+    _data_size_cache.update(at=now, label=label)
+    return label
+
+
+app.jinja_env.globals["data_download_size"] = data_download_size
+
+
 def _make_connection() -> duckdb.DuckDBPyConnection:
     source = _resolve_data_source()
     con = duckdb.connect(database=":memory:")
@@ -1147,6 +1185,8 @@ PAGE_TEMPLATE = """
   </div>""" + NAV_HTML + """
   <p class="note">A numeric search is read as a Gaia source_id or Bright Star Catalogue (HR) number. While I tried my best, completeness and accuracy are never guaranteed. If you expected records that don't appear, try the "Search unmatched records" option.</p>
   <p class="note">Under active development — file bugs or feature requests <a href="https://github.com/zachway/spectra_pointer">on GitHub</a> or email zway1 [at] gsu.edu.</p>
+  {% set data_size = data_download_size() %}
+  <p class="note">Please don't hammer this page with AI queries. All of the data can be downloaded{% if data_size %} (totaling {{ data_size }}){% endif %} <a href="https://astro.gsu.edu/~way/spectra_data/">here</a>.</p>
 
   <nav class="subtabs">
     <button type="button" data-tab="star" class="{{ 'active' if active_search_tab == 'star' else '' }}">Star search</button>
