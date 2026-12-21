@@ -273,4 +273,14 @@ def client(webapp_module, monkeypatch):
     # SIMBAD links on rendered pages pick a host via first_available(), which
     # would probe the real servers; pin it to CDS.
     monkeypatch.setattr(webapp_module.simbad_servers, "first_available", lambda: webapp_module.simbad_servers.SIMBAD_SERVERS[0])
+
+    # Sesame, the last resort when SIMBAD is down, defaults to down as well
+    # so outage tests see the plain "unavailable" message; a test of the
+    # Sesame path overrides these.
+    def sesame_down(*args, **kwargs):
+        from ingest.sesame import SesameUnavailable
+        raise SesameUnavailable("no Sesame instance is reachable (test default)")
+    for name in ("resolve_gaia_source_id_via_sesame", "resolve_bsc_hr_number_via_sesame",
+                 "resolve_stellar_gaia_ids_batch_via_sesame"):
+        monkeypatch.setattr(webapp_module, name, sesame_down)
     return webapp_module.app.test_client()
