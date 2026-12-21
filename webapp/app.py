@@ -71,9 +71,12 @@ from ingest.add_star import (
     GaiaTimeout,
     _launch_gaia_job,
     resolve_bsc_hr_number,
+    resolve_bsc_hr_number_via_sesame,
     resolve_gaia_position,
     resolve_gaia_source_id,
+    resolve_gaia_source_id_via_sesame,
     resolve_stellar_gaia_ids_batch,
+    resolve_stellar_gaia_ids_batch_via_sesame,
 )
 from webapp.instrument_resolving_power import (
     INSTRUMENT_RESOLVING_POWER,
@@ -292,6 +295,36 @@ MIRROR_MAX_NAME_LOOKUPS = {"simbad.harvard.edu": 200, "simbad.idia.ac.za": 40}
 def _simbad_name_lookup_cap() -> int:
     server = simbad_servers.first_available()
     return MIRROR_MAX_NAME_LOOKUPS.get(server, MAX_NAME_LOOKUPS)
+
+
+# When no SIMBAD server is up, names go through Sesame (ingest.sesame) one
+# request each, 3-5 s uncached at CfA on 2026-12-21; with 8 in parallel
+# that's ~2 names/s, so this keeps a batch near 20-25 s.
+SESAME_MAX_NAME_LOOKUPS = 40
+
+
+def _resolve_name_to_gaia(name: str) -> int:
+    """resolve_gaia_source_id with Sesame as the last resort: used when
+    the SIMBAD probe says every server is down, or when SIMBAD fails
+    mid-lookup. Raises DALServiceError only if Sesame is down too; a
+    ValueError (SIMBAD doesn't know the name) is not retried elsewhere."""
+    if _simbad_available():
+        try:
+            return resolve_gaia_source_id(name, gaia_deadline_s=GAIA_SEARCH_DEADLINE_S)
+        except (DALServiceError, requests.RequestException):
+            app.logger.warning("SIMBAD failed resolving %r, trying Sesame", name, exc_info=True)
+    return resolve_gaia_source_id_via_sesame(name, gaia_deadline_s=GAIA_SEARCH_DEADLINE_S)
+
+
+def _resolve_name_to_hr_number(name: str) -> int:
+    """resolve_bsc_hr_number with Sesame as the last resort -- see
+    _resolve_name_to_gaia."""
+    if _simbad_available():
+        try:
+            return resolve_bsc_hr_number(name)
+        except (DALServiceError, requests.RequestException):
+            app.logger.warning("SIMBAD failed resolving %r, trying Sesame", name, exc_info=True)
+    return resolve_bsc_hr_number_via_sesame(name)
 
 DATA_TABLES = (
     "stars", "archives", "spectroscopy_holdings", "archive_sync_state",
@@ -2407,12 +2440,11 @@ def search():
         error, ra, dec = _not_found_error(lookup_query)
         return _blank(query=query, error=error, error_ra=ra, error_dec=dec)
     if star is None:
-        # SIMBAD's TAP service goes down periodically. Say so plainly
+        # SIMBAD's TAP service goes down periodically; Sesame is the last
+        # resort (see _resolve_name_to_gaia). With both down, say so plainly
         # rather than a generic error or (worse) a misleading "not found".
-        if not _simbad_available():
-            return _blank(query=query, error=SIMBAD_UNAVAILABLE_MESSAGE)
         try:
-            source_id = resolve_gaia_source_id(query, gaia_deadline_s=GAIA_SEARCH_DEADLINE_S)
+            source_id = _resolve_name_to_gaia(query)
         except GaiaTimeout:
             what = f"{query!r} couldn't be matched to a Gaia DR3 source"
             return _blank(query=query, error=_gaia_timeout_message(what, GAIA_SEARCH_DEADLINE_S))
@@ -5624,7 +5656,12 @@ def batch_search():
     name_entries = [e for e in entries if not parsed[e][0].isdigit()]
 
     truncated = 0
-    name_cap = _simbad_name_lookup_cap() if name_entries else MAX_NAME_LOOKUPS
+    # No SIMBAD server up: names go through Sesame, one request each.
+    via_sesame = bool(name_entries) and not _simbad_available()
+    if via_sesame:
+        name_cap = SESAME_MAX_NAME_LOOKUPS
+    else:
+        name_cap = _simbad_name_lookup_cap() if name_entries else MAX_NAME_LOOKUPS
     if len(name_entries) > name_cap:
         truncated = len(name_entries) - name_cap
         name_entries = name_entries[:name_cap]
@@ -5637,14 +5674,13 @@ def batch_search():
     if name_entries:
         # resolve_stellar_gaia_ids_batch swallows per-chunk SIMBAD failures,
         # so during an outage it doesn't raise -- it just spends ~75s per
-        # chunk returning nothing. Check first (see _simbad_available).
-        if not _simbad_available():
+        # chunk returning nothing. Checked first (via_sesame, from
+        # _simbad_available), and Sesame takes over when SIMBAD is down.
+        resolver = resolve_stellar_gaia_ids_batch_via_sesame if via_sesame else resolve_stellar_gaia_ids_batch
+        try:
+            name_to_source_id = resolver(name_entries)
+        except (DALServiceError, requests.RequestException):
             batch_error = simbad_down_error
-        else:
-            try:
-                name_to_source_id = resolve_stellar_gaia_ids_batch(name_entries)
-            except (DALServiceError, requests.RequestException):
-                batch_error = simbad_down_error
 
     cur = get_cursor()
     # Everything below is keyed on the DR3 gaia_source_id; DR4 ids are
@@ -5828,7 +5864,10 @@ def batch_search():
         note += f" The first line ({skipped_header!r}) looked like a column header and was skipped."
     if truncated:
         note += f" {truncated} additional name(s) beyond the {name_cap:,} cap were skipped entirely."
-        if name_cap < MAX_NAME_LOOKUPS:
+        if via_sesame:
+            note += (f" (The cap is normally {MAX_NAME_LOOKUPS:,}; it's lower while SIMBAD is down and names are"
+                     " resolved one at a time through CDS's Sesame service.)")
+        elif name_cap < MAX_NAME_LOOKUPS:
             note += f" (The cap is normally {MAX_NAME_LOOKUPS:,}; it's lower while SIMBAD's main server is down and lookups go through its slower mirror.)"
     if adv_filters:
         note += " Holdings counts are filtered by the advanced search options."
@@ -6779,14 +6818,14 @@ def triage_submit():
             # real Gaia DR3 source_id should be attachable here, and add_star()
             # (see the apply-step TODO below) is what fetches-and-inserts a
             # not-yet-tracked star on demand.
-            if not _simbad_available():
-                return _triage_redirect(offset, error=f"Could not resolve {target!r}: {SIMBAD_UNAVAILABLE_MESSAGE}")
             try:
-                proposed_gaia_source_id = resolve_gaia_source_id(target, gaia_deadline_s=GAIA_SEARCH_DEADLINE_S)
+                proposed_gaia_source_id = _resolve_name_to_gaia(target)
             except GaiaTimeout:
                 what = f"{target!r} couldn't be matched to a Gaia DR3 source"
                 return _triage_redirect(offset, error=_gaia_timeout_message(what, GAIA_SEARCH_DEADLINE_S))
-            except (ValueError, DALServiceError) as exc:
+            except (DALServiceError, requests.RequestException):
+                return _triage_redirect(offset, error=f"Could not resolve {target!r}: {SIMBAD_UNAVAILABLE_MESSAGE}")
+            except ValueError as exc:
                 return _triage_redirect(offset, error=f"Could not resolve {target!r}: {exc}")
 
     elif outcome == "attach_bright_star":
@@ -6799,11 +6838,11 @@ def triage_submit():
             # Same SIMBAD-first resolution pattern as attach_gaia_source
             # above, just resolving an HR number instead of a Gaia source_id
             # -- see ingest.add_star.resolve_bsc_hr_number.
-            if not _simbad_available():
-                return _triage_redirect(offset, error=f"Could not resolve {target!r}: {SIMBAD_UNAVAILABLE_MESSAGE}")
             try:
-                proposed_bsc_hr_number = resolve_bsc_hr_number(target)
-            except (ValueError, DALServiceError) as exc:
+                proposed_bsc_hr_number = _resolve_name_to_hr_number(target)
+            except (DALServiceError, requests.RequestException):
+                return _triage_redirect(offset, error=f"Could not resolve {target!r}: {SIMBAD_UNAVAILABLE_MESSAGE}")
+            except ValueError as exc:
                 return _triage_redirect(offset, error=f"Could not resolve {target!r}: {exc}")
 
     elif outcome == "confirmed_absent_from_gaia":

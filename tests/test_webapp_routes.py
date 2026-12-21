@@ -824,3 +824,59 @@ def test_radial_search_rejects_unparseable_coordinates(client):
 def test_star_page_shows_sexagesimal_position(client):
     body = client.get(f"/?q={WEBAPP_TEST_STAR_1}&dr=dr3").get_data(as_text=True)
     assert "(00:42:44.30, +41:16:08.6)" in body
+
+
+def test_search_name_uses_sesame_when_simbad_is_down(client, monkeypatch, webapp_module):
+    # 2026-12-21: every SIMBAD server was down but CfA's Sesame still
+    # resolved names; the search should use it rather than give up.
+    def fail_if_called(name, **kwargs):
+        raise AssertionError("SIMBAD resolver called while SIMBAD is down")
+
+    def via_sesame(name, **kwargs):
+        assert kwargs.get("gaia_deadline_s") == webapp_module.GAIA_SEARCH_DEADLINE_S
+        return WEBAPP_TEST_STAR_1
+    monkeypatch.setattr(webapp_module, "_simbad_available", lambda: False)
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id", fail_if_called)
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id_via_sesame", via_sesame)
+    body = client.get("/?q=SOME+UNTRACKED+NAME").get_data(as_text=True)
+    assert "TESTSPEC" in body
+    assert "SIMBAD is currently unavailable" not in body
+
+
+def test_search_name_falls_back_to_sesame_when_simbad_fails_midway(client, monkeypatch, webapp_module):
+    from pyvo.dal import DALServiceError
+
+    def simbad_fails(name, **kwargs):
+        raise DALServiceError("simbad unreachable")
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id", simbad_fails)
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id_via_sesame", lambda name, **kwargs: WEBAPP_TEST_STAR_1)
+    assert "TESTSPEC" in client.get("/?q=SOME+UNTRACKED+NAME").get_data(as_text=True)
+
+
+def test_search_name_unknown_to_simbad_is_not_retried_through_sesame(client, monkeypatch, webapp_module):
+    def unknown(name, **kwargs):
+        raise ValueError(f"could not resolve {name!r} via SIMBAD")
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id", unknown)
+    monkeypatch.setattr(webapp_module, "resolve_gaia_source_id_via_sesame",
+                        lambda name, **kwargs: pytest.fail("Sesame asked about a name SIMBAD said it doesn't know"))
+    assert "could not resolve" in client.get("/?q=NOT+A+STAR").get_data(as_text=True)
+
+
+def test_batch_search_uses_sesame_with_its_own_cap_when_simbad_is_down(client, monkeypatch, webapp_module):
+    asked = []
+
+    def via_sesame(names):
+        asked.extend(names)
+        return {}
+    monkeypatch.setattr(webapp_module, "_simbad_available", lambda: False)
+    monkeypatch.setattr(webapp_module, "SESAME_MAX_NAME_LOOKUPS", 2)
+    monkeypatch.setattr(webapp_module, "resolve_stellar_gaia_ids_batch",
+                        lambda names: pytest.fail("SIMBAD batch resolver called while SIMBAD is down"))
+    monkeypatch.setattr(webapp_module, "resolve_stellar_gaia_ids_batch_via_sesame", via_sesame)
+    resp = client.post("/batch", data={"names": "Vega\nAltair\nDeneb\n"})
+    assert resp.status_code == 200
+    assert asked == ["Vega", "Altair"]
+    body = resp.get_data(as_text=True)
+    assert "1 additional name(s) beyond the 2 cap were skipped entirely." in body
+    assert "through CDS&#39;s Sesame service" in body
+    assert "SIMBAD is currently unavailable" not in body

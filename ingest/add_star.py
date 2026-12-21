@@ -23,7 +23,7 @@ import psycopg
 from astroquery.gaia import Gaia
 from astroquery.simbad import conf as simbad_conf
 
-from ingest import simbad_servers
+from ingest import sesame, simbad_servers
 from sync.base import RawObservation, clean_float
 from sync.matcher import BSC5_REF_EPOCH, GAIA_DR3_REF_EPOCH
 
@@ -159,12 +159,30 @@ def resolve_gaia_source_id(name: str, cone_radius_arcsec: float = 2.0, gaia_dead
     result = simbad_servers.query(lambda simbad: simbad.query_object(name), "ids")
     if result is None or len(result) == 0:
         raise ValueError(f"could not resolve {name!r} via SIMBAD")
+    return _gaia_source_id_from_simbad(
+        name, result["ids"][0].split("|"), float(result["ra"][0]), float(result["dec"][0]),
+        cone_radius_arcsec, gaia_deadline_s,
+    )
 
-    gaia_tokens = [tok for tok in result["ids"][0].split("|") if tok.startswith("Gaia DR3 ")]
+
+def resolve_gaia_source_id_via_sesame(name: str, cone_radius_arcsec: float = 2.0,
+                                      gaia_deadline_s: float | None = None) -> int:
+    """resolve_gaia_source_id, but asking SIMBAD through Sesame -- the
+    webapp's last resort when no SIMBAD server is up (see ingest.sesame).
+    Same rule: SIMBAD's Gaia DR3 id, else an unambiguous Gaia cone match.
+    Raises sesame.SesameUnavailable if no Sesame instance answers."""
+    result = sesame.resolve(name)
+    if result is None:
+        raise ValueError(f"could not resolve {name!r} via SIMBAD (through Sesame)")
+    return _gaia_source_id_from_simbad(name, result.ids, result.ra, result.dec, cone_radius_arcsec, gaia_deadline_s)
+
+
+def _gaia_source_id_from_simbad(name: str, ids: list[str], ra: float, dec: float,
+                                cone_radius_arcsec: float, gaia_deadline_s: float | None) -> int:
+    gaia_tokens = [tok for tok in ids if tok.startswith("Gaia DR3 ")]
     if gaia_tokens:
         return int(gaia_tokens[0].removeprefix("Gaia DR3 "))
 
-    ra, dec = float(result["ra"][0]), float(result["dec"][0])
     job = _launch_gaia_job(
         GAIA_CONE_QUERY.format(ra=ra, dec=dec, radius_deg=cone_radius_arcsec / 3600), deadline_s=gaia_deadline_s
     )
@@ -314,7 +332,19 @@ def resolve_bsc_hr_number(name: str) -> int:
     if result is None or len(result) == 0:
         raise ValueError(f"could not resolve {name!r} via SIMBAD")
 
-    hr_tokens = [tok for tok in result["ids"][0].split("|") if tok.startswith("HR ")]
+    return _hr_number_from_simbad(name, result["ids"][0].split("|"))
+
+
+def resolve_bsc_hr_number_via_sesame(name: str) -> int:
+    """resolve_bsc_hr_number through Sesame -- see resolve_gaia_source_id_via_sesame."""
+    result = sesame.resolve(name)
+    if result is None:
+        raise ValueError(f"could not resolve {name!r} via SIMBAD (through Sesame)")
+    return _hr_number_from_simbad(name, result.ids)
+
+
+def _hr_number_from_simbad(name: str, ids: list[str]) -> int:
+    hr_tokens = [tok for tok in ids if tok.startswith("HR ")]
     if not hr_tokens:
         raise ValueError(f"{name!r} resolved via SIMBAD but has no Bright Star (HR) catalog number")
     return int(hr_tokens[0].removeprefix("HR "))
@@ -623,6 +653,38 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
             queried_name = str(row["user_specified_id"]).strip()
             resolved[queried_name] = int(gaia_tokens[0].removeprefix("Gaia DR3 "))
     return resolved
+
+
+SESAME_BATCH_WORKERS = 8
+
+
+def resolve_stellar_gaia_ids_batch_via_sesame(names: list[str]) -> dict[str, int]:
+    """resolve_stellar_gaia_ids_batch through Sesame, one name per request
+    (Sesame has no batch form) -- the webapp's last resort when no SIMBAD
+    server is up, for short lists only (see webapp's
+    SESAME_MAX_NAME_LOOKUPS). Same rule: SIMBAD-confirmed stars with a
+    SIMBAD Gaia DR3 id, no cone-search fallback. Raises
+    sesame.SesameUnavailable if no Sesame instance answers at all."""
+    unique_names = sorted({n for n in names if n})
+    if not unique_names:
+        return {}
+    if not sesame.any_available():
+        raise sesame.SesameUnavailable("no Sesame instance is reachable")
+
+    def one(name: str) -> int | None:
+        try:
+            result = sesame.resolve(name)
+        except sesame.SesameUnavailable:
+            logger.warning("Sesame lookup of %r failed on every instance, skipping it", name)
+            return None
+        if result is None or not (result.otype or "").endswith("*"):
+            return None
+        gaia_tokens = [tok for tok in result.ids if tok.startswith("Gaia DR3 ")]
+        return int(gaia_tokens[0].removeprefix("Gaia DR3 ")) if gaia_tokens else None
+
+    with ThreadPoolExecutor(max_workers=SESAME_BATCH_WORKERS) as pool:
+        found = dict(zip(unique_names, pool.map(one, unique_names)))
+    return {name: source_id for name, source_id in found.items() if source_id is not None}
 
 
 def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[RawObservation], offline: bool = False) -> dict:
