@@ -1370,7 +1370,7 @@ PAGE_TEMPLATE = """
       <p>{{ coord_toggle() }}</p>
       <table{% if search_unmatched %} class="compact"{% endif %}>
         {% if search_unmatched %}
-        <tr><th>Archive</th><th>Reported name</th><th>RA</th><th>Dec</th><th>Separation</th><th>Date</th><th>Match status</th><th>Reduction</th><th title="The archive's own proposal/programme identifier for this observation, where the archive reports one">Program</th><th title="yes: the link downloads the spectrum file itself; no: it opens a page on the archive's site you have to go through first">Direct download</th><th>Link</th></tr>
+        <tr><th>Archive</th><th>Reported name</th><th>RA</th><th>Dec</th><th title="Separation from the searched position">Sep.</th><th>Date</th><th>Match status</th><th>Reduction</th><th title="The archive's own proposal/programme identifier for this observation, where the archive reports one">Program</th><th title="yes: the link downloads the spectrum file itself; no: it opens a page on the archive's site you have to go through first">Direct download</th><th>Link</th></tr>
         {% for r in radial_results %}
         <tr>
           <td>{{ r.archive_display_name }}</td>
@@ -1378,7 +1378,7 @@ PAGE_TEMPLATE = """
           <td>{{ ra_cell(r.raw_ra) }}</td>
           <td>{{ dec_cell(r.raw_dec) }}</td>
           <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
-          <td>{{ r.obs_date or "—" }}</td>
+          <td style="white-space: nowrap">{{ r.obs_date or "—" }}</td>
           <td>{{ r.match_status }}</td>
           <td>{{ r.reduction_status or "—" }}</td>
           <td>{{ r.program_id or "—" }}</td>

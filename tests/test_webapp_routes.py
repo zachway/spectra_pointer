@@ -625,7 +625,7 @@ def test_unmatched_radial_search_shows_date_and_reduction_status(client):
     body = client.get(query).get_data(as_text=True)
     assert "<th>Date</th><th>Match status</th><th>Reduction</th>" in body
     row = next(r for r in body.split("<tr>") if "<td>TEST-PROG-0001</td>" in r)
-    cells = [c.split("</td>")[0] for c in row.split("<td>")[1:]]
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row)
     assert cells[5:8] == ["2024-01-01", "matched", "reduced"]
     header = client.get(query + "&format=csv").get_data(as_text=True).splitlines()[0]
     assert "obs_date" in header and "reduction_status" in header
