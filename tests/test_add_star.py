@@ -99,10 +99,40 @@ def test_resolve_stellar_gaia_ids_batch_keeps_earlier_chunks_when_a_later_one_fa
 
 
 def test_is_stellar_otype():
-    for otype in ("*", "PM*", "SN*", "PN", "Psr", "HXB", "LXB", "HX?", "CV?", " PN "):
+    for otype in ("*", "PM*", "SN*", "PN", "Psr", "HXB", "LXB", "HX?", "CV?", " PN ", "s*b", "s*r", "s*y", "Y*O"):
         assert add_star.is_stellar_otype(otype), otype
     for otype in (None, "", "G", "AGN", "QSO", "OpC", "HII", "SNR", "ev", "Pl", "HH", "PN?"):
         assert not add_star.is_stellar_otype(otype), otype
+
+
+def test_simbad_spelling_respaces_squashed_variable_star_names():
+    for given, expected in {
+        "DODra": "DO Dra", "LYHya": "LY Hya", "Z-CHA": "Z Cha", "V404_CYG": "V404 Cyg",
+        "rcra": "R CrA", "LUTRA": "LU TrA", "V4334-SGR": "V4334 Sgr",
+    }.items():
+        assert add_star.simbad_spelling(given) == expected
+    for unchanged in (
+        "DO Dra", "muCen", "MU-CEN", "piAqr", "alfLyr", "Vega", "HD 128620", "NGC1512", "V12Cyg", "ACar", "DODraX",
+    ):
+        assert add_star.simbad_spelling(unchanged) == unchanged
+
+
+def test_resolve_stellar_gaia_ids_batch_returns_squashed_names_as_given(monkeypatch):
+    """GTC logs DO Dra as "DODra", which SIMBAD doesn't know. The result has
+    to be keyed by the archive's own spelling: discover_stars caches that as
+    the star's alias, and it's what the matcher looks up."""
+    asked = []
+
+    def query_objects(chunk, *fields):
+        asked.extend(chunk)
+        return Table({"user_specified_id": ["DO Dra"], "otype": ["CV*"], "ids": ["V* DO Dra|Gaia DR3 7"]})
+
+    monkeypatch.setattr(add_star.simbad_servers, "query_objects", query_objects)
+
+    assert add_star.resolve_stellar_gaia_ids_batch(["DODra", "DO Dra", "DO-DRA"]) == {
+        "DODra": 7, "DO Dra": 7, "DO-DRA": 7
+    }
+    assert asked == ["DO Dra"]
 
 
 def test_resolve_stellar_gaia_ids_batch_keeps_planetary_nebulae(monkeypatch):
