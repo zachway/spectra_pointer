@@ -171,6 +171,13 @@ def test_batch_via_sesame_keeps_only_stars_with_gaia_ids(monkeypatch):
     assert add_star.resolve_stellar_gaia_ids_batch_via_sesame(list(answers)) == {"star": 1, "planetary nebula": 3}
 
 
+def test_batch_via_sesame_respaces_squashed_variable_star_names(monkeypatch):
+    monkeypatch.setattr(add_star.sesame, "any_available", lambda: True)
+    monkeypatch.setattr(add_star.sesame, "resolve",
+                        lambda name: _result(otype="CV*", ids=["Gaia DR3 7"]) if name == "DO Dra" else None)
+    assert add_star.resolve_stellar_gaia_ids_batch_via_sesame(["DODra"]) == {"DODra": 7}
+
+
 def test_batch_via_sesame_raises_when_sesame_is_down(monkeypatch):
     monkeypatch.setattr(add_star.sesame, "any_available", lambda: False)
     with pytest.raises(sesame.SesameUnavailable):

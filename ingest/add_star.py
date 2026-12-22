@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -631,6 +632,10 @@ STELLAR_OTYPES_WITHOUT_STAR_SUFFIX = frozenset({
     "Psr",  # pulsar
     "HXB",  # high-mass X-ray binary
     "LXB",  # low-mass X-ray binary
+    # The star is in the middle of these codes. Unattached holdings, counted
+    # the same way: s*b 13,592; Y*O 7,098; s*r 2,206; s*y 563.
+    "s*b", "s*r", "s*y",  # blue, red, yellow supergiant
+    "Y*O",  # young stellar object
     # Candidates: the subtype is in doubt, not that it's a stellar system.
     "XB?", "HX?", "LX?",  # X-ray binary
     "CV?",  # cataclysmic variable
@@ -645,6 +650,42 @@ def is_stellar_otype(otype) -> bool:
     return code.endswith("*") or code in STELLAR_OTYPES_WITHOUT_STAR_SUFFIX
 
 
+_CONSTELLATIONS = (
+    "And Ant Aps Aql Aqr Ara Ari Aur Boo Cae Cam Cap Car Cas Cen Cep Cet Cha Cir CMa CMi Cnc Col Com CrA CrB "
+    "Crt Cru Crv CVn Cyg Del Dor Dra Equ Eri For Gem Gru Her Hor Hya Hyi Ind Lac Leo Lep Lib LMi Lup Lyn Lyr "
+    "Men Mic Mon Mus Nor Oct Oph Ori Pav Peg Per Phe Pic PsA Psc Pup Pyx Ret Scl Sco Sct Ser Sex Sge Sgr Tau "
+    "Tel TrA Tri Tuc UMa UMi Vel Vir Vol Vul"
+).split()
+_CONSTELLATION_BY_UPPER = {c.upper(): c for c in _CONSTELLATIONS}
+
+# A variable-star name with no space before the constellation: "DODra",
+# "Z-CHA", "V404_CYG". The designations are the ones variables really get:
+# R-Z, two letters without J, or V plus a number. MU/NU/XI/PI are left out
+# because "muCen" is far more often the bright star mu Cen than MU Cen.
+_SQUASHED_VARIABLE_RE = re.compile(
+    r"^([R-Z]|(?!MU|NU|XI|PI)[A-IK-Z]{2}|V\d{3,5})[_-]?(" + "|".join(_CONSTELLATIONS) + r")$", re.IGNORECASE
+)
+
+
+def simbad_spelling(name: str) -> str:
+    """The name to ask SIMBAD for: a squashed variable-star name gets its
+    space back ("DODra" -> "DO Dra"), anything else is unchanged. SIMBAD
+    ignores case and repeated spaces but not a missing one, so it knows
+    "DO Dra" and not "DODra"."""
+    match = _SQUASHED_VARIABLE_RE.match(name.strip())
+    if match is None:
+        return name
+    return f"{match[1].upper()} {_CONSTELLATION_BY_UPPER[match[2].upper()]}"
+
+
+def _by_simbad_spelling(names: list[str]) -> dict[str, list[str]]:
+    """SIMBAD spelling -> the distinct given names that share it."""
+    spellings: dict[str, list[str]] = {}
+    for name in sorted({n for n in names if n}):
+        spellings.setdefault(simbad_spelling(name), []).append(name)
+    return spellings
+
+
 def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
     """Batch-resolve names to Gaia DR3 source_ids, keeping only SIMBAD-confirmed
     stars: most of SIMBAD's object-type codes for stars end in '*' (e.g. '*',
@@ -656,9 +697,11 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
     Used when bulk-seeding tracked stars from an archive's raw target_name
     field, where a full resolve_gaia_source_id() per name (with its
     cone-search fallback) would be too slow at this volume — SIMBAD-or-
-    nothing here, no fallback.
+    nothing here, no fallback. Names go to SIMBAD in simbad_spelling form;
+    the result is keyed by the names as given.
     """
-    unique_names = sorted({n for n in names if n})
+    spellings = _by_simbad_spelling(names)
+    unique_names = sorted(spellings)
     if not unique_names:
         return {}
 
@@ -685,7 +728,8 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
             if not gaia_tokens:
                 continue
             queried_name = str(row["user_specified_id"]).strip()
-            resolved[queried_name] = int(gaia_tokens[0].removeprefix("Gaia DR3 "))
+            for name in spellings.get(queried_name, [queried_name]):
+                resolved[name] = int(gaia_tokens[0].removeprefix("Gaia DR3 "))
     return resolved
 
 
@@ -699,7 +743,8 @@ def resolve_stellar_gaia_ids_batch_via_sesame(names: list[str]) -> dict[str, int
     SESAME_MAX_NAME_LOOKUPS). Same rule: SIMBAD-confirmed stars with a
     SIMBAD Gaia DR3 id, no cone-search fallback. Raises
     sesame.SesameUnavailable if no Sesame instance answers at all."""
-    unique_names = sorted({n for n in names if n})
+    spellings = _by_simbad_spelling(names)
+    unique_names = sorted(spellings)
     if not unique_names:
         return {}
     if not sesame.any_available():
@@ -718,7 +763,11 @@ def resolve_stellar_gaia_ids_batch_via_sesame(names: list[str]) -> dict[str, int
 
     with ThreadPoolExecutor(max_workers=SESAME_BATCH_WORKERS) as pool:
         found = dict(zip(unique_names, pool.map(one, unique_names)))
-    return {name: source_id for name, source_id in found.items() if source_id is not None}
+    return {
+        name: source_id
+        for spelling, source_id in found.items() if source_id is not None
+        for name in spellings[spelling]
+    }
 
 
 def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[RawObservation], offline: bool = False) -> dict:
