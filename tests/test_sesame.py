@@ -162,12 +162,13 @@ def test_batch_via_sesame_keeps_only_stars_with_gaia_ids(monkeypatch):
     answers = {
         "star": _result(otype="PM*", ids=["Gaia DR3 1"]),
         "galaxy": _result(otype="G", ids=["Gaia DR3 2"]),
+        "planetary nebula": _result(otype="PN", ids=["Gaia DR3 3"]),
         "no gaia": _result(otype="*", ids=["HD 1"]),
         "unknown": None,
     }
     monkeypatch.setattr(add_star.sesame, "any_available", lambda: True)
     monkeypatch.setattr(add_star.sesame, "resolve", lambda name: answers[name])
-    assert add_star.resolve_stellar_gaia_ids_batch_via_sesame(list(answers)) == {"star": 1}
+    assert add_star.resolve_stellar_gaia_ids_batch_via_sesame(list(answers)) == {"star": 1, "planetary nebula": 3}
 
 
 def test_batch_via_sesame_raises_when_sesame_is_down(monkeypatch):

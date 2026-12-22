@@ -98,6 +98,28 @@ def test_resolve_stellar_gaia_ids_batch_keeps_earlier_chunks_when_a_later_one_fa
     assert len(query_calls) == 2
 
 
+def test_is_stellar_otype():
+    for otype in ("*", "PM*", "SN*", "PN", "Psr", "HXB", "LXB", "HX?", "CV?", " PN "):
+        assert add_star.is_stellar_otype(otype), otype
+    for otype in (None, "", "G", "AGN", "QSO", "OpC", "HII", "SNR", "ev", "Pl", "HH", "PN?"):
+        assert not add_star.is_stellar_otype(otype), otype
+
+
+def test_resolve_stellar_gaia_ids_batch_keeps_planetary_nebulae(monkeypatch):
+    """LMC N66 is SIMBAD type 'PN' with a Gaia DR3 id; the old "ends in '*'"
+    rule dropped it, leaving all its spectra unattached."""
+    result = Table({
+        "user_specified_id": ["LMC N66", "NGC 1", "PN without Gaia"],
+        "otype": ["PN", "G", "PN"],
+        "ids": ["SV* HV  5967|Gaia DR3 4660144317704532224", "Gaia DR3 1", "PN X"],
+    })
+    monkeypatch.setattr(add_star.simbad_servers, "query_objects", lambda chunk, *fields: result)
+
+    assert add_star.resolve_stellar_gaia_ids_batch(["LMC N66", "NGC 1", "PN without Gaia"]) == {
+        "LMC N66": 4660144317704532224
+    }
+
+
 def test_add_stars_batch_falls_back_to_offline_after_gaia_tap_exhausts_retries(conn, monkeypatch):
     """A live Gaia TAP call that exhausts retries mid-batch (see
     _launch_gaia_job) shouldn't fail the whole add_stars_batch call -- it
