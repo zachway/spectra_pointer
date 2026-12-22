@@ -611,12 +611,47 @@ def add_stars_batch(
 SIMBAD_BATCH_CHUNK_SIZE = 300
 
 
+# SIMBAD object types that are stars (or systems whose spectrum is a star's)
+# but whose code doesn't end in '*', so the suffix rule in is_stellar_otype
+# misses them. SIMBAD's own type tree (its otypedef table) files every one of
+# these under "*".
+#
+# Found 2026-12-22 via LMC N66 (a planetary nebula with ~95 unattached HST/
+# IUE/FUSE/Spitzer/ESO spectra). Unattached holdings whose name resolves to a
+# type below, with a SIMBAD Gaia DR3 id: PN 17,487; HXB 9,625; Psr 2,805 (the
+# optically visible companions, e.g. PSR J1023+0038); LXB 2,373; the
+# candidate binaries/novae ~1,350 together.
+#
+# Left out on purpose, though SIMBAD also files them under "*": 'Pl' (a
+# planet, not its host), 'out'/'HH' (outflows), 'PN?' (often a compact HII
+# region or galaxy instead), and the other '?' candidates. 'ev' (unclassified
+# transient) isn't under "*" at all.
+STELLAR_OTYPES_WITHOUT_STAR_SUFFIX = frozenset({
+    "PN",   # planetary nebula, central star included
+    "Psr",  # pulsar
+    "HXB",  # high-mass X-ray binary
+    "LXB",  # low-mass X-ray binary
+    # Candidates: the subtype is in doubt, not that it's a stellar system.
+    "XB?", "HX?", "LX?",  # X-ray binary
+    "CV?",  # cataclysmic variable
+    "No?",  # nova
+    "Sy?",  # symbiotic star
+})
+
+
+def is_stellar_otype(otype) -> bool:
+    """Whether a SIMBAD object-type code (basic.otype) is one we track."""
+    code = str(otype or "").strip()
+    return code.endswith("*") or code in STELLAR_OTYPES_WITHOUT_STAR_SUFFIX
+
+
 def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
     """Batch-resolve names to Gaia DR3 source_ids, keeping only SIMBAD-confirmed
-    stars: SIMBAD's object-type codes for stars all end in '*' (e.g. '*',
+    stars: most of SIMBAD's object-type codes for stars end in '*' (e.g. '*',
     'PM*', 'WD*', 'SB*'), while non-stellar types don't ('AGN', 'G', 'OpC',
     'BLL', ...) — live-verified against Proxima Centauri, M31, 3C 273,
-    Sirius B, TRAPPIST-1, the Pleiades, and NGC 1.
+    Sirius B, TRAPPIST-1, the Pleiades, and NGC 1. The exceptions, such as
+    planetary nebulae, are in STELLAR_OTYPES_WITHOUT_STAR_SUFFIX.
 
     Used when bulk-seeding tracked stars from an archive's raw target_name
     field, where a full resolve_gaia_source_id() per name (with its
@@ -641,8 +676,7 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
         if result is None:
             continue
         for row in result:
-            otype = row["otype"]
-            if otype is None or not str(otype).strip().endswith("*"):
+            if not is_stellar_otype(row["otype"]):
                 continue
             ids_field = row["ids"]
             if ids_field is None:
@@ -677,7 +711,7 @@ def resolve_stellar_gaia_ids_batch_via_sesame(names: list[str]) -> dict[str, int
         except sesame.SesameUnavailable:
             logger.warning("Sesame lookup of %r failed on every instance, skipping it", name)
             return None
-        if result is None or not (result.otype or "").endswith("*"):
+        if result is None or not is_stellar_otype(result.otype):
             return None
         gaia_tokens = [tok for tok in result.ids if tok.startswith("Gaia DR3 ")]
         return int(gaia_tokens[0].removeprefix("Gaia DR3 ")) if gaia_tokens else None
