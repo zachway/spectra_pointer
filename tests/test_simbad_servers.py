@@ -11,6 +11,7 @@ CDS, CFA, IDIA = simbad_servers.SIMBAD_SERVERS
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
     monkeypatch.setattr(simbad_servers, "_state", {})
+    monkeypatch.setattr(simbad_servers, "_uploads_rejected_at", {})
 
 
 @pytest.fixture
@@ -40,14 +41,41 @@ def test_falls_through_to_idia_when_cds_and_cfa_are_down(up, fake_simbad):
     assert simbad_servers.first_available() == IDIA
 
 
-def test_idia_batches_go_one_by_one(up, fake_simbad):
-    # IDIA's upload failure is a DALQueryError, which doesn't fail over --
-    # so it must never be sent query_objects at all.
+def test_idia_batches_go_out_as_one_upload(up, fake_simbad):
     up.difference_update({CDS, CFA})
-    fake_simbad.responses = {IDIA: lambda name: Table({"main_id": [name], "ids": ["x"]})}
-    result = simbad_servers.query_objects(["Vega", "Proxima"], "ids")
-    assert sorted(result["user_specified_id"]) == ["Proxima", "Vega"]
-    assert {kind for _, kind, _ in fake_simbad.calls} == {"object"}
+    fake_simbad.responses = {IDIA: Table({"user_specified_id": ["Vega"], "ids": ["x"]})}
+    simbad_servers.query_objects(["Vega", "Proxima"], "ids")
+    assert fake_simbad.calls == [(IDIA, "objects", ["Vega", "Proxima"])]
+
+
+def test_a_mirror_that_rejects_an_upload_gets_names_one_by_one_for_a_while(up, fake_simbad, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(simbad_servers.time, "monotonic", lambda: clock[0])
+    up.difference_update({CDS, CFA})
+
+    def answer(arg):
+        if isinstance(arg, list):
+            raise DALQueryError("Simbad's ID normalisation temporarily impossible!")
+        return Table({"main_id": [arg], "ids": ["x"]})
+
+    fake_simbad.responses = {IDIA: answer}
+
+    def kinds():
+        fake_simbad.calls.clear()
+        result = simbad_servers.query_objects(["Vega", "Proxima"], "ids")
+        assert sorted(result["user_specified_id"]) == ["Proxima", "Vega"]
+        return sorted(kind for _, kind, _ in fake_simbad.calls)
+
+    assert kinds() == ["object", "object", "objects"]
+    assert kinds() == ["object", "object"]  # no second doomed upload
+    clock[0] += simbad_servers.UPLOAD_RETRY_S
+    assert kinds() == ["object", "object", "objects"]
+
+
+def test_cds_rejecting_an_upload_is_a_real_error(up, fake_simbad):
+    fake_simbad.responses = {CDS: DALQueryError("bad ADQL")}
+    with pytest.raises(DALQueryError):
+        simbad_servers.query_objects(["Vega"], "ids")
 
 
 class FakeSimbad:

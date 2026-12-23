@@ -39,7 +39,7 @@ from astropy.table import Column, Table, vstack
 from astroquery.exceptions import NoResultsWarning
 from astroquery.simbad import Simbad
 from astroquery.simbad import conf as simbad_conf
-from pyvo.dal.exceptions import DALServiceError
+from pyvo.dal.exceptions import DALQueryError, DALServiceError
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +49,17 @@ for _server in SIMBAD_SERVERS:
     if _server not in simbad_conf.servers_list:
         simbad_conf.servers_list = [*simbad_conf.servers_list, _server]
 
-# Neither mirror takes query_objects, which astroquery 0.4.11 sends as a TAP
-# table upload, so batch lookups against them go name by name. Observed
-# during the CDS outage: CfA answers query_object/plain ADQL in ~0.1s but
-# 504s after 60s on uploads (2026-10-30); IDIA answers query_object in ~2s
-# but fails uploads after ~4 min with "Simbad's ID normalisation
-# temporarily impossible!" -- a DALQueryError, which _run doesn't fail over
-# on, so IDIA must never be sent one (2026-11-04).
-SERVERS_WITHOUT_UPLOADS = frozenset({"simbad.harvard.edu", "simbad.idia.ac.za"})
+# query_objects goes out as one TAP table upload (astroquery 0.4.11). CfA
+# answers query_object/plain ADQL in ~0.1s but 504s after 60s on uploads
+# (2026-10-30), so batch lookups against it go name by name.
+#
+# IDIA takes uploads: 300 names in ~3s, 3,000 in ~12s (2026-12-22), against
+# 40s+ for 300 one by one. It didn't on 2026-11-04 ("Simbad's ID
+# normalisation temporarily impossible!" after ~4 min, a DALQueryError), so a
+# mirror that rejects an upload is remembered in _uploads_rejected_at and gets
+# names one by one for UPLOAD_RETRY_S.
+SERVERS_WITHOUT_UPLOADS = frozenset({"simbad.harvard.edu"})
+UPLOAD_RETRY_S = 3600
 ONE_BY_ONE_WORKERS = 8
 # query_object warns once per name SIMBAD doesn't know -- harmless, but a
 # one-by-one batch of a sync page's target names would print thousands of
@@ -81,6 +84,7 @@ class SimbadUnavailable(DALServiceError):
 
 _state_lock = threading.Lock()
 _state: dict[str, tuple[bool, float]] = {}
+_uploads_rejected_at: dict[str, float] = {}  # server -> time.monotonic()
 
 
 def _probe(server: str) -> bool:
@@ -109,6 +113,14 @@ def server_available(server: str) -> bool:
     with _state_lock:
         _state[server] = (available, time.monotonic())
     return available
+
+
+def _takes_uploads(server: str) -> bool:
+    if server in SERVERS_WITHOUT_UPLOADS:
+        return False
+    with _state_lock:
+        rejected_at = _uploads_rejected_at.get(server)
+    return rejected_at is None or time.monotonic() - rejected_at >= UPLOAD_RETRY_S
 
 
 def mark_down(server: str) -> None:
@@ -159,15 +171,23 @@ def query(fn: Callable[[Simbad], T], *fields: str) -> T:
 
 def query_objects(names: list[str], *fields: str) -> Table:
     """Simbad.query_objects with failover. On a server that can't take TAP
-    uploads (see SERVERS_WITHOUT_UPLOADS) the names are looked up one
+    uploads (see SERVERS_WITHOUT_UPLOADS), or a mirror that rejects this one,
+    the names are looked up one
     query_object call at a time, in parallel, and stacked into the same
     shape: one row per resolved name, with user_specified_id set to the
     name as given. Names SIMBAD doesn't know are just absent, as with
     query_objects."""
 
     def run(server: str) -> Table:
-        if server not in SERVERS_WITHOUT_UPLOADS:
-            return _client(server, fields).query_objects(names)
+        if _takes_uploads(server):
+            try:
+                return _client(server, fields).query_objects(names)
+            except DALQueryError:
+                if server == SIMBAD_SERVERS[0]:  # CDS itself: a real query error
+                    raise
+                logger.warning("SIMBAD mirror %s rejected a bulk lookup, going name by name", server, exc_info=True)
+                with _state_lock:
+                    _uploads_rejected_at[server] = time.monotonic()
 
         def one(name: str) -> Table | None:
             result = _client(server, fields).query_object(name)
