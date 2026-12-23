@@ -104,6 +104,26 @@ def test_max_changes_stops_before_writing(db, tmp_path, monkeypatch):
     assert _state(db)["misplaced"][0] == TARGET
 
 
+def test_counterparts_are_attached_and_undone(db, monkeypatch):
+    star = db.execute("SELECT star_id FROM stars WHERE gaia_source_id = %s", (WRONG,)).fetchone()[0]
+    db.execute("UPDATE spectroscopy_holdings SET star_id = NULL WHERE archive_obs_id = 'far'")
+
+    def track(conn, positions):  # its own tests are in test_gaia_counterpart.py
+        conn.execute("UPDATE stars SET name_aliases = array_append(name_aliases, 'Vega') WHERE star_id = %s", (star,))
+        return {"Vega": star}
+
+    monkeypatch.setattr(rr, "track_counterparts", track)
+    db.commit()
+    before = _state(db)
+    assert rr.apply_counterparts(db, {"Vega": (175.9, 71.7), "Nothing There": (1.0, 2.0)}) == 1
+    after = _state(db)
+    assert after["other name"] == (WRONG, "name_resolved", "matched", None)
+    assert {k: v for k, v in after.items() if k != "other name"} == {k: v for k, v in before.items() if k != "other name"}
+    assert rr.undo(db) == 1
+    assert _state(db) == before
+    assert db.execute("SELECT name_aliases FROM stars WHERE star_id = %s", (star,)).fetchone()[0] == ["Other"]
+
+
 def test_drop_ambiguous():
     names = {"MU Cen": (1, 0.0, 0.0), "mu Cen": (2, 0.0, 0.0), "DODra": (3, 0.0, 0.0), "Z-CHA": (4, 0.0, 0.0)}
     kept = rr.drop_ambiguous(names, {"DODRA": 3, "Z-CHA": 99})
