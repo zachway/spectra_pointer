@@ -203,8 +203,9 @@ def apply_counterparts(conn: psycopg.Connection, positions: dict[str, tuple[floa
     return attach(conn, [(h, old, star_of[name]) for h, old, name in changes])
 
 
-def attach(conn: psycopg.Connection, todo: list[tuple[int, int | None, int]]) -> int:
-    """todo: (holding id, star_id it has now, star_id to give it)."""
+def attach(conn: psycopg.Connection, todo: list[tuple], method: str = "name_resolved") -> int:
+    """todo: (holding id, star_id it has now, star_id to give it[, separation in arcsec])."""
+    conn.execute(BACKUP_SQL)
     updated = 0
     for i in range(0, len(todo), UPDATE_CHUNK):
         chunk = todo[i : i + UPDATE_CHUNK]
@@ -214,9 +215,10 @@ def attach(conn: psycopg.Connection, todo: list[tuple[int, int | None, int]]) ->
             cur.execute(
                 """
                 WITH new AS (
-                    SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[]) AS t(id, old_star_id, new_star_id)
+                    SELECT * FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[], %s::real[])
+                        AS t(id, old_star_id, new_star_id, new_theta)
                 ), locked AS (
-                    SELECT h.id, h.star_id, h.match_method, h.match_status, h.theta_arcsec, new.new_star_id
+                    SELECT h.id, h.star_id, h.match_method, h.match_status, h.theta_arcsec, new.new_star_id, new.new_theta
                     FROM spectroscopy_holdings h JOIN new ON new.id = h.id
                     WHERE h.star_id IS NOT DISTINCT FROM new.old_star_id
                       AND h.match_method NOT IN ('name_resolved', 'direct_gaia_column', 'manual')
@@ -228,11 +230,12 @@ def attach(conn: psycopg.Connection, todo: list[tuple[int, int | None, int]]) ->
                     ON CONFLICT (holding_id) DO UPDATE SET new_star_id = EXCLUDED.new_star_id
                 )
                 UPDATE spectroscopy_holdings h
-                SET star_id = l.new_star_id, match_method = 'name_resolved', match_status = 'matched',
-                    theta_arcsec = NULL, updated_at = now()
+                SET star_id = l.new_star_id, match_method = %s, match_status = 'matched',
+                    theta_arcsec = l.new_theta, updated_at = now()
                 FROM locked l WHERE h.id = l.id
                 """,
-                ([c[0] for c in chunk], [c[1] for c in chunk], [c[2] for c in chunk]),
+                ([c[0] for c in chunk], [c[1] for c in chunk], [c[2] for c in chunk],
+                 [c[3] if len(c) > 3 else None for c in chunk], method),
             )
             updated += cur.rowcount
         conn.commit()
@@ -249,7 +252,7 @@ def undo(conn: psycopg.Connection) -> int:
             SET star_id = b.old_star_id, match_method = b.match_method, match_status = b.match_status,
                 theta_arcsec = b.theta_arcsec, updated_at = now()
             FROM reprocess_names_backup b
-            WHERE h.id = b.holding_id AND h.star_id = b.new_star_id AND h.match_method = 'name_resolved'
+            WHERE h.id = b.holding_id AND h.star_id = b.new_star_id AND h.match_status = 'matched'
             """
         )
         restored = cur.rowcount
