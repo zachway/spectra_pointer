@@ -25,6 +25,7 @@ from astroquery.gaia import Gaia
 from astroquery.simbad import conf as simbad_conf
 
 from ingest import sesame, simbad_servers
+from ingest.gaia_counterpart import COUNTERPART_OTYPES, track_counterparts
 from sync.base import RawObservation, clean_float
 from sync.matcher import BSC5_REF_EPOCH, GAIA_DR3_REF_EPOCH
 
@@ -686,7 +687,9 @@ def _by_simbad_spelling(names: list[str]) -> dict[str, list[str]]:
     return spellings
 
 
-def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
+def resolve_stellar_gaia_ids_batch(
+    names: list[str], unlisted: dict[str, tuple[float, float]] | None = None
+) -> dict[str, int]:
     """Batch-resolve names to Gaia DR3 source_ids, keeping only SIMBAD-confirmed
     stars: most of SIMBAD's object-type codes for stars end in '*' (e.g. '*',
     'PM*', 'WD*', 'SB*'), while non-stellar types don't ('AGN', 'G', 'OpC',
@@ -699,6 +702,9 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
     cone-search fallback) would be too slow at this volume — SIMBAD-or-
     nothing here, no fallback. Names go to SIMBAD in simbad_spelling form;
     the result is keyed by the names as given.
+
+    unlisted, if given, is filled with name -> SIMBAD (ra, dec) for the CVs
+    and novae SIMBAD has no Gaia id for (see ingest.gaia_counterpart).
     """
     spellings = _by_simbad_spelling(names)
     unique_names = sorted(spellings)
@@ -725,9 +731,14 @@ def resolve_stellar_gaia_ids_batch(names: list[str]) -> dict[str, int]:
             if ids_field is None:
                 continue
             gaia_tokens = [tok for tok in str(ids_field).split("|") if tok.startswith("Gaia DR3 ")]
-            if not gaia_tokens:
-                continue
             queried_name = str(row["user_specified_id"]).strip()
+            if not gaia_tokens:
+                if unlisted is not None and str(row["otype"]).strip() in COUNTERPART_OTYPES:
+                    ra, dec = clean_float(row["ra"]), clean_float(row["dec"])
+                    if ra is not None and dec is not None:
+                        for name in spellings.get(queried_name, [queried_name]):
+                            unlisted[name] = (ra, dec)
+                continue
             for name in spellings.get(queried_name, [queried_name]):
                 resolved[name] = int(gaia_tokens[0].removeprefix("Gaia DR3 "))
     return resolved
@@ -777,7 +788,9 @@ def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[Ra
     source_id is trusted outright (Gaia's own catalog is the "is this real"
     check already); a record with only a raw_target_name gets that name
     batch-resolved via SIMBAD and kept only if SIMBAD calls it stellar (see
-    resolve_stellar_gaia_ids_batch). Records with neither are left for
+    resolve_stellar_gaia_ids_batch) with a Gaia DR3 id, or if it's a CV or
+    nova with an unmistakable Gaia DR4 source at SIMBAD's position
+    (ingest.gaia_counterpart). Records with neither are left for
     sync.matcher's positional fallback against whatever's already tracked.
 
     Shared between sync.runner (incremental production syncs) and
@@ -815,9 +828,10 @@ def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[Ra
     names = [r.raw_target_name for r in unnamed if r.raw_target_name]
     unique_names = len({n for n in names if n})
     name_to_gaia: dict[str, int] = {}
+    unlisted: dict[str, tuple[float, float]] = {}
     if names:
         try:
-            name_to_gaia = resolve_stellar_gaia_ids_batch(names)
+            name_to_gaia = resolve_stellar_gaia_ids_batch(names, unlisted=unlisted)
         except Exception:
             # SIMBAD outages happen — degrade to direct-Gaia-only +
             # positional matching against
@@ -829,10 +843,18 @@ def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[Ra
 
     all_ids = [r.gaia_source_id for r in direct] + list(name_to_gaia.values())
     result = add_stars_batch(conn, all_ids, known_aliases=known_aliases, offline=offline)
+    counterparts: dict[str, int] = {}
+    if unlisted:
+        try:
+            counterparts = track_counterparts(conn, unlisted)
+        except Exception:
+            # A bonus on top of SIMBAD's own ids: never worth losing the page.
+            conn.rollback()
+            logger.warning("%s: Gaia counterpart search failed, continuing without it", archive_code, exc_info=True)
     return {
         "stars_added": result.added,
         "names_attempted": unique_names,
-        "names_resolved": len(name_to_gaia),
+        "names_resolved": len(name_to_gaia) + len(counterparts),
         "gaia_degraded": result.gaia_degraded,
     }
 
