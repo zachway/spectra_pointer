@@ -27,6 +27,8 @@ is still deferred):
   a different star: an HR9070/LQ And record 49 degrees from where that star
   is is still SIMBAD-confirmed to be the correct alias regardless), so it's
   worth a human's attention rather than being silently dropped.
+  A Gaia source_id written inside the target name ("feh_TARG<id>") counts as
+  a name match too, when no alias matched (see sync.target_ids).
 - positional_easy_match: only for records that didn't identifier-match. A
   q3c-indexed radial query (see _load_candidate_stars) narrows the tracked
   star list down to a small spatially-relevant candidate set per observation
@@ -52,6 +54,7 @@ from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from erfa import ErfaWarning
 
+from sync import target_ids
 from sync.base import RawObservation
 
 EASY_MATCH_RADIUS_ARCSEC = 1.0
@@ -520,6 +523,11 @@ def match_records(conn: psycopg.Connection, archive_code: str, records: list[Raw
     # module docstring) — a name match that fails the check falls through to
     # positional matching below instead of being trusted blindly.
     alias_lookup, star_positions = _load_star_aliases(conn)
+    named_ids = target_ids.target_ids(no_gaia_column)
+    star_of_id = target_ids.tracked_stars(conn, named_ids.values())
+    # Its Gaia id names a star we don't track, so a lone tracked star inside a
+    # widened radius is some other star: these only get the default radius.
+    untracked_target: set[int] = set()
     positional = []
     # Records whose name match was rejected by the sanity check — tracked by
     # identity (not content) since a positional fallback that also comes up
@@ -530,12 +538,21 @@ def match_records(conn: psycopg.Connection, archive_code: str, records: list[Raw
     with conn.cursor() as cur:
         for r in no_gaia_column:
             star_id = _lookup_star_id(r.raw_target_name, alias_lookup) if r.raw_target_name else None
+            if star_id is None and id(r) in named_ids and named_ids[id(r)] not in star_of_id:
+                # A DR2 id SIMBAD translated: discover_stars caches it this way.
+                star_id = alias_lookup.get(_normalize_name(f"Gaia DR2 {named_ids[id(r)].source_id}"))
             if star_id is not None and _name_match_plausible(star_id, star_positions, r):
                 _upsert_holding(cur, archive_code, r, star_id, "name_resolved", "matched", None)
+                counts["name_matched"] += 1
+            elif id(r) in named_ids and named_ids[id(r)] in star_of_id:
+                # Position already checked by target_ids.
+                _upsert_holding(cur, archive_code, r, star_of_id[named_ids[id(r)]], "name_resolved", "matched", None)
                 counts["name_matched"] += 1
             else:
                 if star_id is not None:
                     name_match_rejected.add(id(r))
+                if id(r) in named_ids:
+                    untracked_target.add(id(r))
                 positional.append(r)
     conn.commit()
 
@@ -568,7 +585,9 @@ def match_records(conn: psycopg.Connection, archive_code: str, records: list[Raw
     # both for the candidate-loading query and the final match radius.
     by_epoch = defaultdict(list)
     for r in positional:
-        by_epoch[(_to_jyear(r.obs_date), _match_radius_arcsec(archive_code, r.instrument))].append(r)
+        radius = (EASY_MATCH_RADIUS_ARCSEC if id(r) in untracked_target
+                  else _match_radius_arcsec(archive_code, r.instrument))
+        by_epoch[(_to_jyear(r.obs_date), radius)].append(r)
 
     with conn.cursor() as cur:
         for (epoch, radius_arcsec), recs in by_epoch.items():
