@@ -1844,15 +1844,34 @@ PAGE_TEMPLATE = """
 
   <div id="tab-batch" class="search-tab-panel"{{ "" if active_search_tab == "batch" else " hidden" }}>
   <h2>Batch lookup</h2>
-  <p class="note">Paste or upload Gaia source_ids and/or star names, one per line. Name lookups (non-numeric)
-    are capped at {{ max_name_lookups }} per batch; source_id lookups aren't. A column-header first line
-    (e.g. <code>source_id</code> or <code>name</code>) is skipped. Use Advanced search below to
-    count only holdings from specific archives/instruments.</p>
+  {% set coords_mode = batch_kind == "coords" %}
   <form method="post" action="batch" enctype="multipart/form-data" id="batch-form">
-    <textarea name="names" rows="8" placeholder="4472832130942575872&#10;Proxima Centauri&#10;Barnard's Star"></textarea>
+    <p>My list contains:
+      <label><input type="radio" name="kind" value="ids"{{ "" if coords_mode else " checked" }}> source_ids / star names</label>
+      <label><input type="radio" name="kind" value="coords"{{ " checked" if coords_mode else "" }}> coordinates</label></p>
+    <p class="note" data-batch-kind="ids"{{ " hidden" if coords_mode else "" }}>Paste or upload Gaia source_ids and/or star names, one per line. Name lookups (non-numeric)
+      are capped at {{ max_name_lookups }} per batch; source_id lookups aren't. A column-header first line
+      (e.g. <code>source_id</code> or <code>name</code>) is skipped. Use Advanced search below to
+      count only holdings from specific archives/instruments.</p>
+    <p class="note" data-batch-kind="coords"{{ "" if coords_mode else " hidden" }}>Paste or upload one position per line, RA then Dec,
+      separated by a comma, tab or space: decimal degrees (<code>279.23473, 38.78369</code>) or sexagesimal with RA in hours
+      (<code>18:36:56.3 +38:47:01</code>). Up to {{ "{:,}".format(batch_max_coords) }} positions per batch. A column-header first line is
+      skipped. Star positions are mostly Gaia's (epoch 2016 or later), so the J2000 position of a
+      fast-moving star can miss it, or land on a neighbor. Use Advanced search below to count only holdings from
+      specific archives/instruments.</p>
+    <textarea name="names" rows="8" placeholder="{% if coords_mode %}279.23473, 38.78369&#10;18:36:56.3 +38:47:01{% else %}4472832130942575872&#10;Proxima Centauri&#10;Barnard's Star{% endif %}">{% if coords_mode %}
+{{ batch_names_text or "" }}{% endif %}</textarea>
     <p><input type="file" name="file" accept=".txt,.csv"></p>
+    <div data-batch-kind="coords"{{ "" if coords_mode else " hidden" }}>
+      <p><label>Radius (arcsec, max {{ '%g'|format(batch_max_radius) }})
+        <input type="text" name="radius" size="8" value="{{ batch_radius or '%g'|format(batch_default_radius) }}"></label></p>
+      <p><label class="unmatched-toggle" style="margin-left: 0">
+        <input type="checkbox" name="search_unmatched" value="1"{{ " checked" if batch_unmatched else "" }}>
+        Search unmatched records (<span class="caveat-tip" tabindex="0" title="Returns individual archive records near each position instead of stars. Includes records not confidently matched to a known star (see Match status), alongside matched ones. Names/positions are exactly as reported by the archive, unverified, and can be inaccurate for skipped/needs-review rows.">hover/click for caveats</span>)
+      </label></p>
+    </div>
     {% if dr4_search_available %}
-    <p><label>source_ids are Gaia
+    <p data-batch-kind="ids"{{ " hidden" if coords_mode else "" }}><label>source_ids are Gaia
       <select name="dr">
         <option value="dr4"{{ " selected" if gaia_release == "dr4" else "" }}>DR4</option>
         <option value="dr3"{{ " selected" if gaia_release == "dr3" else "" }}>DR3</option>
@@ -1875,6 +1894,18 @@ PAGE_TEMPLATE = """
       // changing the picks doesn't send stale copies too.
       var batchForm = document.getElementById('batch-form');
       if (!batchForm) return;
+      // Show only the help text and options for the picked kind of list.
+      var placeholders = { ids: "4472832130942575872\\nProxima Centauri\\nBarnard's Star",
+                           coords: '279.23473, 38.78369\\n18:36:56.3 +38:47:01' };
+      function syncKind() {
+        var kind = batchForm.querySelector('input[name="kind"]:checked').value;
+        batchForm.querySelectorAll('[data-batch-kind]').forEach(function(el) {
+          el.hidden = el.getAttribute('data-batch-kind') !== kind;
+        });
+        batchForm.querySelector('textarea[name="names"]').placeholder = placeholders[kind];
+      }
+      batchForm.querySelectorAll('input[name="kind"]').forEach(function(r) { r.addEventListener('change', syncKind); });
+      syncKind();  // browsers can restore a changed radio on reload/back
       batchForm.addEventListener('submit', function() {
         batchForm.querySelectorAll('input.adv-copy').forEach(function(el) { el.remove(); });
         document.querySelectorAll('[form="star-form"][name^="adv_"]').forEach(function(field) {
@@ -1895,12 +1926,18 @@ PAGE_TEMPLATE = """
         results on screen can be downloaded without re-pasting/re-uploading. -#}
     <h3>Results</h3>
     <form method="post" action="batch" class="batch-download">
-      <textarea name="names" hidden>{{ batch_names_text }}</textarea>
+      <textarea name="names" hidden>
+{{ batch_names_text }}</textarea>
+      {% if coords_mode %}
+      <input type="hidden" name="kind" value="coords">
+      <input type="hidden" name="radius" value="{{ batch_radius }}">
+      {% if batch_unmatched %}<input type="hidden" name="search_unmatched" value="1">{% endif %}
+      {% endif %}
       <input type="hidden" name="dr" value="{{ batch_release or gaia_release }}">
       {% for name, value in adv_pairs %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
       <button type="submit" name="format" value="csv">Download these results as CSV</button>
-      <span class="note">One row per holding{% if adv_active %}, filtered the same way{% endif %}. Re-runs the lookup,
-        so name lookups hit SIMBAD again.</span>
+      <span class="note">One row per {{ "record" if batch_unmatched else "holding" }}{% if adv_active %}, filtered the same way{% endif %}.{% if not coords_mode %} Re-runs the lookup,
+        so name lookups hit SIMBAD again.{% endif %}</span>
     </form>
   {% endif %}
 
@@ -1912,7 +1949,47 @@ PAGE_TEMPLATE = """
     <p class="note">{{ batch_note }}</p>
   {% endif %}
 
-  {% if batch_results %}
+  {% if batch_results and coords_mode %}
+    <p>{{ coord_toggle() }}</p>
+    <table class="compact">
+      {% if batch_unmatched %}
+      <tr><th>Query</th><th>Archive</th><th>Reported name</th><th>RA</th><th>Dec</th><th title="Separation from the searched position">Sep.</th><th>Date</th><th>Match status</th><th>Reduction</th><th>Program</th><th title="download: the spectrum file itself; open: a page on the archive's site you have to go through first">Link</th></tr>
+      {% for r in batch_results %}
+      <tr>
+        <td>{{ r.query }}</td>
+        {% if r.sep_arcsec is none %}<td colspan="10">{{ r.status }}</td>{% else %}
+        <td>{{ archive_instrument_label(r.archive, r.instrument, r.archive) }}</td>
+        <td style="overflow-wrap: anywhere">{{ r.raw_target_name or "—" }}</td>
+        <td>{{ ra_cell(r.raw_ra) }}</td>
+        <td>{{ dec_cell(r.raw_dec) }}</td>
+        <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
+        <td style="white-space: nowrap">{{ r.obs_date or "—" }}</td>
+        <td>{{ r.match_status }}</td>
+        <td>{{ r.reduction_status or "—" }}</td>
+        <td style="overflow-wrap: anywhere">{{ r.program_id or "—" }}</td>
+        <td>{% if r.archive_url %}<a href="{{ r.archive_url }}" target="_blank" rel="noopener">{{ "download" if r.direct_download == "yes" else "open" }}</a>{% else %}—{% endif %}</td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+      {% else %}
+      <tr><th>Query</th><th>Star</th><th>RA</th><th>Dec</th><th title="Separation from the searched position">Sep.</th><th>G mag</th><th>Holdings</th>{% if adv_active %}<th>Matched holdings</th>{% endif %}</tr>
+      {% for r in batch_results %}
+      <tr>
+        <td>{{ r.query }}</td>
+        {% if r.sep_arcsec is none %}<td colspan="{{ 7 if adv_active else 6 }}">{{ r.status }}</td>{% else %}
+        <td><a href="/?{{ r.search_q }}">{{ r.known_as }}</a></td>
+        <td>{{ ra_cell(r.ra) }}</td>
+        <td>{{ dec_cell(r.dec) }}</td>
+        <td>{{ '%.1f"'|format(r.sep_arcsec) }}</td>
+        <td>{{ "%.2f"|format(r.phot_g_mean_mag) if r.phot_g_mean_mag is not none else "—" }}</td>
+        <td>{{ r.holdings_count }}</td>
+        {% if adv_active %}<td>{{ r.adv_matches|join(", ") if r.adv_matches else "—" }}</td>{% endif %}
+        {% endif %}
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </table>
+  {% elif batch_results %}
     <table>
       <tr><th>Query</th>{% if dr4_search_available %}<th>Gaia DR4 source_id</th>{% endif %}<th>Gaia DR3 source_id</th><th>Tracked</th><th>Known as</th><th>Holdings</th>{% if adv_active %}<th>Matched holdings</th>{% endif %}</tr>
       {% for r in batch_results %}
@@ -2232,7 +2309,7 @@ def _not_found_error(source_id) -> tuple[str, float | None, float | None]:
 
 
 def _blank_batch(batch_error=None, batch_note=None, batch_results=None, adv_active=False, batch_entries=(),
-                 batch_release=None):
+                 batch_release=None, **extra):
     return render_template_string(
         PAGE_TEMPLATE, query=None, star=None, holdings=None, wavelength_chart=None,
         error=None, resolved_source_id=None,
@@ -2240,7 +2317,7 @@ def _blank_batch(batch_error=None, batch_note=None, batch_results=None, adv_acti
         batch_error=batch_error, batch_note=batch_note, batch_results=batch_results,
         batch_names_text="\n".join(batch_entries), batch_release=batch_release,
         active_tab="search", active_search_tab="batch",
-        adv_active=adv_active,
+        adv_active=adv_active, **extra,
         **_advanced_search_context(),
     )
 
@@ -5626,6 +5703,304 @@ def _dr4_only_batch_stars(cur, dr4_ids: list[int], adv_filters) -> dict[int, tup
     return {s["gaia_dr4_source_id"]: (s, holdings[sid]) for sid, s in stars.items()}
 
 
+# Batch search by position. Every coordinate goes through one scan of the
+# table plus a hash join on sky cells, not one cone search each, so cost is
+# nearly independent of list length. Measured on joy 2026-12-28 for the scan
+# step (17.9M stars / 47.4M position-bearing records, 10" radius), CPU
+# seconds at 1 / 10,000 / 100,000 coordinates: stars 1.1 / 1.4 / 2.1,
+# records 4.3 / 4.4 / 6.3. The coordinate cap therefore just matches
+# MAX_NAME_LOOKUPS; what can actually blow up is the number of matches (tens
+# of thousands of junk records share placeholder positions like 0,0), which
+# BATCH_COORD_MAX_ROWS bounds.
+BATCH_MAX_COORDS = 2000
+BATCH_COORD_DEFAULT_RADIUS_ARCSEC = 5.0
+BATCH_COORD_MAX_RADIUS_ARCSEC = 300.0
+BATCH_COORD_MAX_ROWS = 200_000
+# Rows shown on the page; the CSV has all of them.
+BATCH_COORD_MAX_DISPLAY_ROWS = 2000
+# Per query, under Apache's 60 s proxy timeout.
+BATCH_COORD_TIMEOUT_SECONDS = 25.0
+
+app.jinja_env.globals.update(
+    batch_max_coords=BATCH_MAX_COORDS,
+    batch_default_radius=BATCH_COORD_DEFAULT_RADIUS_ARCSEC,
+    batch_max_radius=BATCH_COORD_MAX_RADIUS_ARCSEC,
+)
+
+# Sky cells for the join: 0.1 deg Dec zones split into 1 deg RA bins, except
+# within 1 deg of a pole, where a zone is a single cell (RA bins get
+# arbitrarily narrow there). Zone height must stay above the max radius.
+_CELL_ZONES_PER_DEG = 10
+_CELL_POLAR_ZONE = 89 * _CELL_ZONES_PER_DEG
+
+
+def _sky_cells(ra: float, dec: float, radius_deg: float) -> list[int]:
+    """Every cell a cone could touch. Must agree with _sky_cell_sql."""
+    cells = []
+    for zone in range(math.floor((dec - radius_deg) * _CELL_ZONES_PER_DEG),
+                      math.floor((dec + radius_deg) * _CELL_ZONES_PER_DEG) + 1):
+        if zone >= _CELL_POLAR_ZONE or zone < -_CELL_POLAR_ZONE:
+            cells.append(zone * 360)
+            continue
+        # The cone's RA half-width. A cone reaching a non-polar zone is
+        # centred well short of the pole, so the ratio stays below 1.
+        half = math.degrees(math.asin(math.sin(math.radians(radius_deg)) / math.cos(math.radians(dec))))
+        bins = {b % 360 for b in range(math.floor(ra - half), math.floor(ra + half) + 1)}
+        cells.extend(zone * 360 + b for b in bins)
+    return cells
+
+
+def _sky_cell_sql(ra: str, dec: str) -> str:
+    zone = f"CAST(floor({dec} * {_CELL_ZONES_PER_DEG}) AS BIGINT)"
+    return (f"{zone} * 360 + CASE WHEN {zone} >= {_CELL_POLAR_ZONE} OR {zone} < -{_CELL_POLAR_ZONE} THEN 0 "
+            f"ELSE CAST(floor((({ra} % 360) + 360) % 360) AS BIGINT) END")
+
+
+def _parse_coord_pair(entry: str) -> tuple[float, float]:
+    """One "RA Dec" line -> degrees. Raises ValueError if it isn't one."""
+    entry = entry.replace('"', "")
+    if re.search(r"[,;\t]", entry):
+        parts = [p.strip() for p in re.split(r"[,;\t]", entry) if p.strip()]
+        if len(parts) != 2:
+            raise ValueError("expected two columns")
+        ra_text, dec_text = parts
+    else:
+        # Space-separated, where sexagesimal values may contain spaces too:
+        # Dec starts at its sign, or else halfway ("12 34 56 05 06 07").
+        tokens = entry.split()
+        signed = [i for i, t in enumerate(tokens) if i and t[0] in "+-"]
+        if len(signed) == 1:
+            split = signed[0]
+        elif not signed and len(tokens) in (2, 4, 6):
+            split = len(tokens) // 2
+        else:
+            raise ValueError("can't tell RA from Dec")
+        ra_text, dec_text = " ".join(tokens[:split]), " ".join(tokens[split:])
+    ra, dec = _parse_coord(ra_text, is_ra=True), _parse_coord(dec_text, is_ra=False)
+    if not (math.isfinite(ra) and -90.0 <= dec <= 90.0):
+        raise ValueError("out of range")
+    return ra % 360.0, dec
+
+
+def _batch_cone_match(cur, table: str, id_col: str, ra_col: str, dec_col: str,
+                      coords: list[tuple[int, float, float]], radius_deg: float) -> list[tuple[int, int, float]]:
+    """(coordinate index, row id, separation in degrees) for every row of
+    `table` within radius_deg of each (index, ra, dec), at most
+    BATCH_COORD_MAX_ROWS + 1 of them (the caller treats the extra one as
+    "too many")."""
+    cells = [[i, ra, dec, cell] for i, ra, dec in coords for cell in _sky_cells(ra, dec, radius_deg)]
+    decs = [c[2] for c in coords]
+    _execute_with_timeout(
+        cur,
+        f"""
+        WITH cells AS (
+            SELECT CAST(v[1] AS INTEGER) AS i, v[2] AS ra0, v[3] AS dec0, CAST(v[4] AS BIGINT) AS cell
+            FROM (SELECT unnest(from_json(?, '[["DOUBLE"]]')) AS v)
+        ), pairs AS (
+            -- haversine: acos loses precision at arcsecond separations
+            SELECT c.i, t.row_id,
+                degrees(2 * asin(least(1.0, sqrt(
+                    pow(sin(radians(t.dec1 - c.dec0) / 2), 2) +
+                    cos(radians(c.dec0)) * cos(radians(t.dec1)) * pow(sin(radians(t.ra1 - c.ra0) / 2), 2)
+                )))) AS sep_deg
+            FROM (
+                SELECT {id_col} AS row_id, {ra_col} AS ra1, {dec_col} AS dec1, {_sky_cell_sql(ra_col, dec_col)} AS cell
+                FROM {table}
+                WHERE {dec_col} BETWEEN ? AND ? AND isfinite({ra_col})
+            ) t
+            JOIN cells c ON c.cell = t.cell
+        )
+        SELECT i, row_id, sep_deg FROM pairs WHERE sep_deg <= ? LIMIT {BATCH_COORD_MAX_ROWS + 1}
+        """,
+        [json.dumps(cells), max(-90.0, min(decs) - radius_deg), min(90.0, max(decs) + radius_deg), radius_deg],
+        BATCH_COORD_TIMEOUT_SECONDS,
+    )
+    return cur.fetchall()
+
+
+def _rows_by_id(cur, sql: str, ids: set[int]) -> list[dict]:
+    """Run `sql`, whose only parameter is a JSON list of ids."""
+    _execute_with_timeout(cur, sql, [json.dumps(sorted(ids))], BATCH_COORD_TIMEOUT_SECONDS)
+    return _rows_as_dicts(cur)
+
+
+class _TooManyRows(Exception):
+    pass
+
+
+def _batch_coord_stars(cur, coords, radius_deg, adv_filters, want_holdings: bool) -> dict[int, list[dict]]:
+    """Coordinate index -> tracked stars near it, nearest first."""
+    pairs = _batch_cone_match(cur, "stars", "star_id", "ra", "dec", coords, radius_deg)
+    if len(pairs) > BATCH_COORD_MAX_ROWS:
+        raise _TooManyRows
+    if not pairs:
+        return {}
+    ids = {p[1] for p in pairs}
+    ids_sql = "SELECT unnest(from_json(?, '[\"BIGINT\"]'))"
+    stars = {r["star_id"]: r for r in _rows_by_id(
+        cur,
+        f"""
+        SELECT star_id, gaia_source_id, gaia_dr4_source_id, bsc_hr_number, ra, dec, phot_g_mean_mag,
+               name_aliases, input_name
+        FROM stars WHERE star_id IN ({ids_sql})
+        """, ids)}
+    counts = {r["star_id"]: r["n"] for r in _rows_by_id(
+        cur, f"SELECT star_id, count(*) AS n FROM spectroscopy_holdings WHERE star_id IN ({ids_sql}) GROUP BY star_id",
+        ids)}
+    holdings: dict[int, list[dict]] = defaultdict(list)
+    if adv_filters or want_holdings:
+        if sum(counts.get(p[1], 0) for p in pairs) > BATCH_COORD_MAX_ROWS:
+            raise _TooManyRows
+        for h in _rows_by_id(
+            cur,
+            f"""
+            SELECT h.star_id, a.archive_code, a.display_name, h.instrument, h.obs_date, h.program_id,
+                   h.match_status, h.match_method, h.reduction_status, h.archive_url
+            FROM spectroscopy_holdings h JOIN archives a ON a.archive_code = h.archive_code
+            WHERE h.star_id IN ({ids_sql})
+            ORDER BY a.display_name, h.instrument, h.obs_date
+            """, ids):
+            if not adv_filters or _holding_matches_advanced_filters(h, adv_filters):
+                holdings[h["star_id"]].append(h)
+        counts = {sid: len(rows) for sid, rows in holdings.items()}
+    for sid, star in stars.items():
+        star["known_as"] = _known_as(star)
+        star["search_q"] = _search_q(star)
+        star["holdings_count"] = counts.get(sid, 0)
+        star["holdings"] = holdings.get(sid, [])
+        star["adv_matches"] = sorted({archive_instrument_label(h["display_name"], h["instrument"])
+                                      for h in star["holdings"]}) if adv_filters else []
+    found: dict[int, list[dict]] = defaultdict(list)
+    for i, sid, sep in sorted(pairs, key=lambda p: (p[0], p[2], p[1])):
+        found[i].append({**stars[sid], "sep_arcsec": sep * 3600.0})
+    return found
+
+
+def _batch_coord_records(cur, coords, radius_deg, adv_filters) -> dict[int, list[dict]]:
+    """Coordinate index -> archive records reported near it (matched to a
+    star or not), nearest first."""
+    pairs = _batch_cone_match(cur, "spectroscopy_holdings_by_position", "id", "raw_ra", "raw_dec", coords, radius_deg)
+    if len(pairs) > BATCH_COORD_MAX_ROWS:
+        raise _TooManyRows
+    if not pairs:
+        return {}
+    records = {r["id"]: r for r in _rows_by_id(
+        cur,
+        """
+        SELECT h.id, a.archive_code, a.display_name, a.display_name AS archive, h.instrument, h.obs_date,
+               h.match_status, h.raw_target_name, h.raw_ra, h.raw_dec, h.program_id, h.reduction_status, h.archive_url
+        FROM spectroscopy_holdings h JOIN archives a ON a.archive_code = h.archive_code
+        WHERE h.id IN (SELECT unnest(from_json(?, '["BIGINT"]')))
+        """, {p[1] for p in pairs})}
+    found: dict[int, list[dict]] = defaultdict(list)
+    for i, rid, sep in sorted(pairs, key=lambda p: (p[0], p[2], p[1])):
+        r = records.get(rid)
+        if r is None or (adv_filters and not _holding_matches_advanced_filters(r, adv_filters)):
+            continue
+        found[i].append({**r, "sep_arcsec": sep * 3600.0,
+                         "direct_download": _direct_download_label(r["archive_code"], r["archive_url"])})
+    return found
+
+
+def _batch_coord_search(entries: list[str], export_csv: bool, adv_filters: dict | None):
+    unmatched = bool(request.form.get("search_unmatched"))
+    radius_text = request.form.get("radius", "").strip()
+
+    def render(error=None, note=None, results=None):
+        return _blank_batch(batch_error=error, batch_note=note, batch_results=results, adv_active=bool(adv_filters),
+                            batch_entries=entries, batch_kind="coords", batch_radius=radius_text,
+                            batch_unmatched=unmatched)
+
+    try:
+        radius = float(radius_text) if radius_text else BATCH_COORD_DEFAULT_RADIUS_ARCSEC
+    except ValueError:
+        radius = math.nan
+    if not (math.isfinite(radius) and radius > 0):
+        return render(error="Radius must be a positive number of arcseconds.")
+    radius = min(radius, BATCH_COORD_MAX_RADIUS_ARCSEC)
+    radius_text = f"{radius:g}"
+
+    notes = []
+    # A first line with a word in it is a column header ("ra,dec", "RAJ2000
+    # DEJ2000"), not a mistyped position -- sexagesimal units are one letter.
+    if entries and re.search(r"[A-Za-z]{2,}", entries[0]):
+        notes.append(f"The first line ({entries[0]!r}) looked like a column header and was skipped.")
+        entries = entries[1:]
+    if not entries:
+        return render(error="No coordinates found in the upload.")
+    if len(entries) > BATCH_MAX_COORDS:
+        notes.append(f"{len(entries) - BATCH_MAX_COORDS:,} line(s) beyond the {BATCH_MAX_COORDS:,} cap were skipped entirely.")
+        entries = entries[:BATCH_MAX_COORDS]
+
+    coords = []
+    unreadable = set()
+    for i, entry in enumerate(entries):
+        try:
+            coords.append((i, *_parse_coord_pair(entry)))
+        except ValueError:
+            unreadable.add(i)
+    if not coords:
+        return render(error="None of these lines could be read as coordinates. Use RA then Dec, in decimal degrees or "
+                            "sexagesimal (e.g. 12:34:56.7 -05:06:07; RA in hours).")
+    if unreadable:
+        notes.append(f"{len(unreadable):,} line(s) couldn't be read as coordinates.")
+
+    cur = get_cursor()
+    try:
+        if unmatched:
+            found = _batch_coord_records(cur, coords, radius / 3600.0, adv_filters)
+        else:
+            found = _batch_coord_stars(cur, coords, radius / 3600.0, adv_filters, want_holdings=export_csv)
+    except TimeoutError:
+        return render(error="This search took too long and was cancelled -- try a smaller radius or a shorter list.")
+    except _TooManyRows:
+        return render(error=f"This search matches more than {BATCH_COORD_MAX_ROWS:,} records -- try a smaller radius "
+                            "or split the list.")
+
+    # Every input line gets at least one row, so none vanish silently.
+    kind = "record" if unmatched else "star"
+    rows = []
+    for i, entry in enumerate(entries):
+        if i in found:
+            rows.extend({"query": entry, "status": "found", **r} for r in found[i])
+        else:
+            status = "not readable as coordinates" if i in unreadable else f"no {kind} within radius"
+            rows.append({"query": entry, "status": status, "sep_arcsec": None})
+
+    if export_csv:
+        if unmatched:
+            fields = ["query", "status", "archive", "raw_target_name", "raw_ra", "raw_dec", "sep_arcsec", "match_status",
+                      "instrument", "obs_date", "program_id", "reduction_status", "direct_download", "archive_url"]
+            csv_rows = rows
+        else:
+            # One row per holding, like the source_id/name batch CSV.
+            star_fields = ["query", "status", "gaia_source_id", "gaia_dr4_source_id", "known_as", "ra", "dec",
+                           "sep_arcsec", "phot_g_mean_mag"]
+            fields = star_fields + ["archive", "instrument", "obs_date", "program_id", "match_status", "match_method",
+                                    "reduction_status", "direct_download", "archive_url"]
+            csv_rows = []
+            for r in rows:
+                base = {f: r.get(f) for f in star_fields}
+                csv_rows.extend(
+                    {**base, **h, "archive": h["display_name"],
+                     "direct_download": _direct_download_label(h["archive_code"], h["archive_url"])}
+                    for h in r.get("holdings", []))
+                if not r.get("holdings"):
+                    csv_rows.append(base)
+        return _csv_response(fields, [{f: r.get(f) for f in fields} for r in csv_rows],
+                             f"spectra_pointer_batch_coordinates{'_unmatched' if unmatched else ''}.csv")
+
+    n_found = sum(len(v) for v in found.values())
+    notes.insert(0, f'{len(coords):,} position(s) searched within {radius:g}": {n_found:,} {kind}(s) found '
+                    f"near {len(found):,} of them.")
+    if len(rows) > BATCH_COORD_MAX_DISPLAY_ROWS:
+        notes.append(f"Showing the first {BATCH_COORD_MAX_DISPLAY_ROWS:,} of {len(rows):,} rows; the CSV has all of them.")
+    if adv_filters:
+        notes.append("Records are filtered by the advanced search options." if unmatched
+                     else "Holdings counts are filtered by the advanced search options.")
+    return render(note=" ".join(notes), results=rows[:BATCH_COORD_MAX_DISPLAY_ROWS])
+
+
 @app.route("/batch", methods=["POST"])
 def batch_search():
     export_csv = request.form.get("format", "").strip().lower() == "csv"
@@ -5637,6 +6012,8 @@ def batch_search():
         text = request.form.get("names", "")
 
     entries = _parse_batch_lines(text)
+    if request.form.get("kind") == "coords":
+        return _batch_coord_search(entries, export_csv, adv_filters)
     # A CSV's column-header row (e.g. "source_id") isn't an entry -- left in,
     # it gets sent to SIMBAD and reported back as an unresolved star name.
     skipped_header = None

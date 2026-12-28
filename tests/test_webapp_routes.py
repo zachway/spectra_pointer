@@ -891,3 +891,113 @@ def test_batch_search_uses_sesame_with_its_own_cap_when_simbad_is_down(client, m
     assert "1 additional name(s) beyond the 2 cap were skipped entirely." in body
     assert "through CDS&#39;s Sesame service" in body
     assert "SIMBAD is currently unavailable" not in body
+
+
+# --- Batch search by coordinates ---------------------------------------------
+
+@pytest.mark.parametrize("line,expected", [
+    ("10.5, -20.25", (10.5, -20.25)),
+    ("10.5\t-20.25", (10.5, -20.25)),
+    ("10.5 20.25", (10.5, 20.25)),
+    ('"10.5","20.25"', (10.5, 20.25)),
+    ("-10.5 20.25", (349.5, 20.25)),
+    ("12:00:00 -05:30:00", (180.0, -5.5)),
+    ("12h00m00s,-5d30m00s", (180.0, -5.5)),
+    ("12 00 00 -05 30 00", (180.0, -5.5)),
+    ("12 00 00 05 30 00", (180.0, 5.5)),
+    ("12 00 00, 05 30 00", (180.0, 5.5)),
+])
+def test_parse_coord_pair(webapp_module, line, expected):
+    assert webapp_module._parse_coord_pair(line) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("line", ["10.5", "10.5,95", "nan nan", "1 2 3", "1,2,3", "Vega", "inf 5"])
+def test_parse_coord_pair_rejects(webapp_module, line):
+    with pytest.raises(ValueError):
+        webapp_module._parse_coord_pair(line)
+
+
+def test_batch_cone_match_agrees_with_brute_force(webapp_module):
+    """The sky-cell join must not lose pairs at RA 0/360, cell edges or the poles."""
+    import numpy as np
+    from astropy.coordinates import SkyCoord
+
+    rng = np.random.default_rng(1)
+    radius = webapp_module.BATCH_COORD_MAX_RADIUS_ARCSEC / 3600.0
+    ra, dec = [], []
+    for ra0, dec0 in [(0, 0), (359.99, 45), (180, 89), (77, 89.95), (0, 90), (200, -89), (10, -90), (33, 88.95), (120.0, -60.0)]:
+        dec.extend(np.clip(dec0 + rng.uniform(-0.15, 0.15, 150), -90, 90))
+        ra.extend(ra0 + rng.uniform(-0.2, 0.2, 150) / max(np.cos(np.radians(dec0)), 1e-3))
+    ra, dec = np.array(ra), np.array(dec)  # ra deliberately runs outside 0-360
+    cur = webapp_module.get_cursor()
+    cur.execute("CREATE TEMP TABLE pts AS SELECT unnest(?::BIGINT[]) AS id, unnest(?::DOUBLE[]) AS ra, unnest(?::DOUBLE[]) AS dec",
+                [list(range(len(ra))), ra.tolist(), dec.tolist()])
+    coords = [(i, float(ra[i] % 360), float(dec[i])) for i in range(0, len(ra), 5)]
+    got = {(i, j) for i, j, _ in webapp_module._batch_cone_match(cur, "pts", "id", "ra", "dec", coords, radius)}
+    sky = SkyCoord(ra, dec, unit="deg")
+    want = {(i, int(j)) for i, _, _ in coords for j in np.flatnonzero(sky[i].separation(sky).deg <= radius)}
+    assert len(want) > len(coords)
+    assert got == want
+
+
+def _coord_batch(client, names, **extra):
+    resp = client.post("/batch", data={"kind": "coords", "names": names, **extra})
+    assert resp.status_code == 200
+    return resp.get_data(as_text=True)
+
+
+def test_batch_coords_returns_stars_and_reports_every_line(client):
+    body = _coord_batch(client, "ra,dec\n10.68458,41.26906\n00:42:44.30 +41:16:08.6\n150.0 -30.0\n5,5\njunk\n")
+    assert body.count("TEST STAR ONE</a>") == 2
+    assert "no star within radius" in body
+    assert "not readable as coordinates" in body
+    assert "column header and was skipped" in body
+    assert "4 position(s) searched" in body and "3 star(s) found near 3 of them" in body
+    assert 'name="kind" value="coords" checked' in body
+
+
+def test_batch_coords_star_csv_has_one_row_per_holding(client):
+    rows = _csv_data_rows(_coord_batch(client, "10.68458,41.26906\n5,5", format="csv"))
+    assert sum("Webapp Test Archive" in r for r in rows) == 3
+    assert any("no star within radius" in r for r in rows)
+
+
+def test_batch_coords_star_filters(client):
+    rows = _csv_data_rows(_coord_batch(client, "10.68458,41.26906", format="csv",
+                                       adv_source=WEBAPP_TEST_ARCHIVE_CODE_B))
+    assert len(rows) == 1 and "OTHERSPEC" in rows[0]
+
+
+def test_batch_coords_unmatched_returns_records(client):
+    body = _coord_batch(client, "10.68458,41.26906\n5,5", search_unmatched="1", radius="10")
+    assert "https://example.invalid/obs/1" in body and "TEST-PROG-0001" in body
+    assert "no record within radius" in body
+    assert '<input type="hidden" name="search_unmatched" value="1">' in body
+    rows = _csv_data_rows(_coord_batch(client, "10.68458,41.26906", search_unmatched="1", format="csv"))
+    assert len(rows) == 2
+
+
+def test_batch_coords_unmatched_applies_filters(client):
+    body = _coord_batch(client, "10.68458,41.26906", search_unmatched="1", adv_source=WEBAPP_TEST_ARCHIVE_CODE_B)
+    assert "no record within radius" in body
+
+
+def test_batch_coords_radius_is_respected_and_validated(client):
+    near = f"10.68458,{41.26906 + 20 / 3600}"
+    assert "no star within radius" in _coord_batch(client, near)
+    assert "TEST STAR ONE</a>" in _coord_batch(client, near, radius="21")
+    for bad in ("abc", "-1", "nan"):
+        assert "Radius must be a positive number" in _coord_batch(client, near, radius=bad)
+
+
+def test_batch_coords_caps(client, monkeypatch, webapp_module):
+    monkeypatch.setattr(webapp_module, "BATCH_MAX_COORDS", 2)
+    body = _coord_batch(client, "5,5\n10.68458,41.26906\n150,-30\n")
+    assert "1 line(s) beyond the 2 cap" in body
+    monkeypatch.setattr(webapp_module, "BATCH_COORD_MAX_ROWS", 1)
+    assert "matches more than 1 records" in _coord_batch(client, "10.68458,41.26906", search_unmatched="1")
+
+
+def test_batch_coords_with_nothing_readable(client):
+    assert "None of these lines" in _coord_batch(client, "4472832130942575872\n")
+    assert "No coordinates found" in _coord_batch(client, "")

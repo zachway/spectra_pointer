@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Batch search accepts a list of up to 2,000 coordinates (decimal or
+  sexagesimal) with a radius of up to 300", returning either tracked stars or,
+  with "Search unmatched records", individual archive records.
+
 - Fully reduced empirical stellar libraries, at a JOSS reviewer's request:
   two new archives, `irtf_library` (IRTF Spectral Library and Extended IRTF
   Library, via IRSA) and `lick_ids` (the Lick/IDS stellar library from
