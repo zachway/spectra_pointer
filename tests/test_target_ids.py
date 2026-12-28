@@ -18,6 +18,20 @@ FEROS_RA, FEROS_DEC = 270.792777, -17.46382
 TEST_ID = 900000000000000123
 
 
+@pytest.fixture(autouse=True)
+def _clean_up(request):
+    """conftest cleans before each test, not after; test_webapp_routes, which
+    runs next, counts whatever is left."""
+    conn = request.getfixturevalue("conn") if "conn" in request.fixturenames else None
+    yield
+    if conn is not None:
+        conn.rollback()
+        conn.execute("DELETE FROM spectroscopy_holdings WHERE archive_code = 'eso'")
+        conn.execute("DELETE FROM stars WHERE gaia_source_id BETWEEN %s AND %s", (TEST_ID, TEST_ID + 10))
+        conn.execute("DROP TABLE IF EXISTS reprocess_names_backup, reprocess_names_alias_backup")
+        conn.commit()
+
+
 def _pixel_centre(source_id):
     lon, lat = target_ids._HEALPIX_12.healpix_to_lonlat([source_id >> 35])
     return float(lon.to_value(u.deg)[0]), float(lat.to_value(u.deg)[0])
