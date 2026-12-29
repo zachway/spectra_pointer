@@ -35,10 +35,17 @@ record (GNIRS spectrum, direct FITS file resolved and downloadable).
 s_ra/s_dec read via clean_float — can be masked on real rows (confirmed as a
 real pattern via mast.py), and a bare float() would turn that into NaN and
 crash the matcher's KD-tree build outright.
+
+NIFS positions come from Gemini's own archive instead (see nifs_positions):
+CADC's are ~180" off for most NIFS spectra, Gemini's within ~3" (checked
+2026-12-28 on name-matched stars). CADC agrees with Gemini for GNIRS, GPI and
+PHOENIX.
 """
 
+from datetime import date, timedelta
 from urllib.parse import quote
 
+import requests
 from astropy.time import Time
 
 from sync.base import RawObservation, clean_float, make_tap_service, reduction_status_from_calib_level
@@ -61,6 +68,23 @@ DATALINK_URL = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/caom2ops/datalink?ID
 _INSTRUMENT_LABELS = {"michelle": "Michelle", "TReCS": "T-ReCS", "F2": "Flamingos-2"}
 
 
+GEMINI_SUMMARY_URL = "https://archive.gemini.edu/jsonsummary/canonical/NIFS/{start:%Y%m%d}-{end:%Y%m%d}"
+GEMINI_ROW_CAP = 2000  # the service silently stops here (see _goa_common)
+
+
+def nifs_positions(start: date, end: date) -> dict[str, tuple[float, float]]:
+    """File name (N20101111S0239) -> (ra, dec) from Gemini's archive, for NIFS
+    files of the nights start to end. Needs no login."""
+    resp = requests.get(GEMINI_SUMMARY_URL.format(start=start, end=end), timeout=(15, 120))
+    resp.raise_for_status()
+    rows = resp.json()
+    if len(rows) >= GEMINI_ROW_CAP and end > start:
+        middle = start + (end - start) // 2
+        return {**nifs_positions(start, middle), **nifs_positions(middle + timedelta(days=1), end)}
+    return {row["name"].split(".")[0]: (row["ra"], row["dec"]) for row in rows
+            if row.get("ra") is not None and row.get("dec") is not None}
+
+
 def fetch(cursor: dict) -> tuple[list[RawObservation], dict]:
     window_start = cursor.get("window_start", FIRST_REAL_T_MIN)
     now_t_min = Time.now().mjd
@@ -74,18 +98,29 @@ def fetch(cursor: dict) -> tuple[list[RawObservation], dict]:
             break
         window_start = window_end
 
+    nifs = {}
+    if any(str(row["instrument_name"]) == "NIFS" for row in table):
+        # Files are named by night, up to a day either side of the UT date.
+        # A failure here fails the page, to be retried: CADC's position would
+        # send the positional fallback to the wrong stars.
+        nifs = nifs_positions(Time(window_start, format="mjd").to_datetime().date() - timedelta(days=1),
+                              Time(window_end, format="mjd").to_datetime().date() + timedelta(days=1))
+
     records = []
     for row in table:
         t_min = float(row["t_min"])
         did = str(row["obs_publisher_did"])
+        ra, dec = clean_float(row["s_ra"]), clean_float(row["s_dec"])
+        if str(row["instrument_name"]) == "NIFS":
+            ra, dec = nifs.get(did.rsplit("/", 1)[-1], (None, None))
         records.append(
             RawObservation(
                 archive_obs_id=did,
                 archive_url=DATALINK_URL.format(did=quote(did, safe="")),
                 instrument=_INSTRUMENT_LABELS.get(str(row["instrument_name"]), str(row["instrument_name"])),
                 obs_date=Time(t_min, format="mjd").to_datetime().date(),
-                ra=clean_float(row["s_ra"]),
-                dec=clean_float(row["s_dec"]),
+                ra=ra,
+                dec=dec,
                 raw_target_name=str(row["target_name"]),
                 reduction_status=reduction_status_from_calib_level(row["calib_level"]),
             )

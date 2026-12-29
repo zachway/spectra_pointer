@@ -63,6 +63,10 @@ a given group gets a positional fallback or falls through to name-only;
 this is not a fixed per-instrument property -- checking only one `-1d`
 record would incorrectly suggest otherwise.
 
+That centroid is the detector's footprint, not the target. For FLOYDS it is
+~165" from the star (2026-12-28), so FLOYDS reads the target position from the
+frame's header instead (header_position), one small request per observation.
+
 Some very old/manually-triggered engineering frames carry a null
 `observation_id` (observed, 2017-era ENG-proposal NRES frames with no
 proposal_id and no target_name at all) -- grouping on that key blindly
@@ -174,6 +178,29 @@ def _centroid(area: dict | None) -> tuple[float, float] | None:
     return lon, lat
 
 
+def _sexagesimal(value, scale: float) -> float | None:
+    parts = str(value or "").strip().lstrip("+-").split(":")
+    try:
+        degrees = sum(float(p) / 60**i for i, p in enumerate(parts)) * scale if len(parts) == 3 else None
+    except ValueError:
+        return None
+    return -degrees if degrees is not None and str(value).strip().startswith("-") else degrees
+
+
+def header_position(frame_id: int) -> tuple[float, float] | None:
+    """Target position from a frame's FITS header: the catalogue coordinates
+    the observer asked for (CAT-RA/CAT-DEC, newer frames), else the
+    telescope's (RA/DEC). None if the header has neither."""
+    resp = requests.get(f"{BASE_URL}{frame_id}/headers/", timeout=(15, 60))
+    resp.raise_for_status()
+    header = resp.json().get("data", {})
+    for ra_key, dec_key in (("CAT-RA", "CAT-DEC"), ("RA", "DEC")):
+        ra, dec = _sexagesimal(header.get(ra_key), 15.0), _sexagesimal(header.get(dec_key), 1.0)
+        if ra is not None and dec is not None and 0 <= ra < 360 and -90 <= dec <= 90 and (ra, dec) != (0.0, 0.0):
+            return ra, dec
+    return None
+
+
 def _get_frames(obstype: str, last_date: str, limit: int, offset: int = 0) -> list[dict]:
     resp = requests.get(
         BASE_URL,
@@ -250,7 +277,7 @@ def _fetch_one_page(obstype: str, last_date: str) -> list[dict]:
     return results
 
 
-def fetch(cursor: dict, obstype: str, instrument: str) -> tuple[list[RawObservation], dict]:
+def fetch(cursor: dict, obstype: str, instrument: str, position_from_header: bool = False) -> tuple[list[RawObservation], dict]:
     last_date = cursor.get("last_date", EPOCH)
     last_ids = set(cursor.get("last_ids", []))
 
@@ -284,7 +311,7 @@ def fetch(cursor: dict, obstype: str, instrument: str) -> tuple[list[RawObservat
     records = []
     for blkuid, members in groups.items():
         best = min(members, key=_rank)
-        centroid = _centroid(best.get("area"))
+        centroid = header_position(best["id"]) if position_from_header else _centroid(best.get("area"))
         ra, dec = centroid if centroid else (None, None)
         obs_date: date = datetime.strptime(best["observation_day"], "%Y-%m-%d").date()
         records.append(
