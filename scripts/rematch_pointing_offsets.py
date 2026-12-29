@@ -37,6 +37,7 @@ from collections import Counter, defaultdict
 
 import astropy_healpix as ah
 import duckdb
+import numpy as np
 import psycopg
 from astropy import units as u
 
@@ -54,6 +55,11 @@ UPDATE_CHUNK = 5000
 PAUSE_S = 3  # morgan has 2 cores, shared with the syncs and exports
 
 _HEALPIX_12 = ah.HEALPix(nside=4096, order="nested")
+# Gaia is read one patch (3.4' across) at a time and reused for every position
+# in it: most positions are repeat visits, and a query costs ~0.3 s whatever
+# its size.
+_PATCH = ah.HEALPix(nside=1024, order="nested")
+_PATCH_REACH_ARCSEC = 180.0  # centre to corner is under 2.9'
 
 HOLDINGS_SQL = """
 SELECT id, archive_code, instrument, obs_date, raw_ra, raw_dec, star_id
@@ -76,13 +82,14 @@ CREATE TABLE IF NOT EXISTS pointing_rematch_backup (
 """
 
 
-def separation(ra: float, dec: float, year: float, star: tuple) -> float:
-    """star: (ra, dec, pmra, pmdec, ref_epoch). Arcsec at the given year."""
+def separation(ra: float, dec: float, year: float, star):
+    """star: (ra, dec, pmra, pmdec, ref_epoch), numbers or arrays. Arcsec at
+    the given year."""
     sra, sdec, pmra, pmdec, epoch = star
-    dt = year - (epoch or 2016.0)
-    sdec += (pmdec or 0.0) * dt / 3.6e6
-    x = ((sra - ra + 540) % 360 - 180) * math.cos(math.radians(dec)) * 3600 + (pmra or 0.0) * dt / 1000
-    return math.hypot(x, (sdec - dec) * 3600)
+    dt = year - (2016.0 if epoch is None else epoch)
+    dy = (sdec - dec) * 3600 + (0.0 if pmdec is None else pmdec) * dt / 1000
+    dx = ((sra - ra + 540) % 360 - 180) * math.cos(math.radians(dec)) * 3600 + (0.0 if pmra is None else pmra) * dt / 1000
+    return np.hypot(dx, dy)
 
 
 def group_holdings(rows, model: po.OffsetModel, only=None, since=None, voted=frozenset()) -> dict[tuple, dict]:
@@ -104,23 +111,42 @@ def group_holdings(rows, model: po.OffsetModel, only=None, since=None, voted=fro
     return groups
 
 
-def decide(conn: psycopg.Connection, archive: str, ra: float, dec: float, year: float, bsc: list[tuple]):
+def patch_of(ra, dec):
+    return _PATCH.lonlat_to_healpix(ra * u.deg, dec * u.deg)
+
+
+def patch_pool(conn: psycopg.Connection, patch: int) -> dict[str, np.ndarray]:
+    """Gaia DR4 sources within CONE_ARCSEC of anywhere in the patch."""
+    lon, lat = _PATCH.healpix_to_lonlat(patch)
+    pixels = sorted(int(p) for p in _HEALPIX_12.cone_search_lonlat(
+        lon, lat, (CONE_ARCSEC + _PATCH_REACH_ARCSEC) * u.arcsec))
+    # Neighbouring pixels are consecutive source_id ranges: join them.
+    runs = [[pixels[0], pixels[0]]]
+    for p in pixels[1:]:
+        if p == runs[-1][1] + 1:
+            runs[-1][1] = p
+        else:
+            runs.append([p, p])
+    ranges = " OR ".join(f"source_id BETWEEN {lo << 35} AND {((hi + 1) << 35) - 1}" for lo, hi in runs)
+    rows = conn.execute(
+        "SELECT source_id, phot_g_mean_mag, ra, dec, coalesce(pmra, 0), coalesce(pmdec, 0), ref_epoch "
+        f"FROM gaia_dr4_source_mirror WHERE in_gaia_source AND ({ranges})").fetchall()
+    return {"ids": np.array([row[0] for row in rows], dtype=np.int64),
+            "mags": np.array([np.nan if row[1] is None else row[1] for row in rows], dtype=float),
+            "stars": np.array([row[2:] for row in rows], dtype=float).reshape(-1, 5)}
+
+
+def decide(archive: str, ra: float, dec: float, year: float, pool: dict[str, np.ndarray], bsc: list[tuple]):
     """(DR4 id or None, star_id or None, separation or None, reason)."""
-    pixels = sorted(int(p) for p in _HEALPIX_12.cone_search_lonlat(ra * u.deg, dec * u.deg, CONE_ARCSEC * u.arcsec))
-    ranges = " OR ".join(f"source_id BETWEEN {p << 35} AND {((p + 1) << 35) - 1}" for p in pixels)
-    pool = conn.execute(
-        "SELECT source_id, phot_g_mean_mag, ra, dec, pmra, pmdec, ref_epoch FROM gaia_dr4_source_mirror "
-        f"WHERE in_gaia_source AND ({ranges})").fetchall()
-    candidates = []
-    for source_id, mag, *star in pool:
-        sep = separation(ra, dec, year, star)
-        if sep <= RADIUS:
-            candidates.append(Candidate(None, None, "gaia_untracked", sep, mag, source_id))
+    sep = separation(ra, dec, year, pool["stars"].T)
+    candidates = [Candidate(None, None, "gaia_untracked", float(sep[i]),
+                            None if np.isnan(pool["mags"][i]) else float(pool["mags"][i]), int(pool["ids"][i]))
+                  for i in np.flatnonzero(sep <= RADIUS)]
     for star_id, *star in bsc:
         if abs(star[1] - dec) < 0.2:
-            sep = separation(ra, dec, year, star)
-            if sep <= RADIUS:
-                candidates.append(Candidate(star_id, None, "bsc5", sep, None))
+            bsc_sep = float(separation(ra, dec, year, star))
+            if bsc_sep <= RADIUS:
+                candidates.append(Candidate(star_id, None, "bsc5", bsc_sep, None))
     winner, reason = pick_best_candidate(archive, candidates)
     if winner is None:
         return None, None, None, reason
@@ -136,16 +162,19 @@ def run_decide(conn: psycopg.Connection, path: str, groups: dict[tuple, dict], l
     # Sky order, so neighbouring fields are read from cache.
     todo = [k for k in groups if k not in done]
     if todo:
-        pix = _HEALPIX_12.lonlat_to_healpix([k[1] for k in todo] * u.deg, [k[2] for k in todo] * u.deg)
-        todo = [k for _, k in sorted(zip(pix.tolist(), todo))][:limit]
+        patches = patch_of(np.array([k[1] for k in todo]), np.array([k[2] for k in todo])).tolist()
+        todo = sorted(zip(patches, todo))[:limit]
     logger.info("%d positions, %d decided earlier, %d to do", len(groups), len(groups.keys() & done), len(todo))
     start = time.monotonic()
+    patch, pool = None, None
     with open(path, "a") as f:
-        for i, key in enumerate(todo, 1):
-            dr4_id, star_id, sep, reason = decide(conn, *key, bsc)
+        for i, (key_patch, key) in enumerate(todo, 1):
+            if key_patch != patch:
+                patch, pool = key_patch, patch_pool(conn, key_patch)
+            dr4_id, star_id, sep, reason = decide(*key, pool, bsc)
             f.write(json.dumps({"key": key, "instrument": groups[key]["instrument"], "dr4": dr4_id, "star": star_id,
                                 "sep": sep, "reason": reason, "holdings": groups[key]["holdings"]}) + "\n")
-            if i % 500 == 0:
+            if i % 1000 == 0:
                 f.flush()
                 logger.info("%d of %d decided, %.2f s each", i, len(todo), (time.monotonic() - start) / i)
 

@@ -182,7 +182,7 @@ def test_rematch_decides_and_applies(db, tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_decide(conn, archive, dec_ra, dec_dec, year, bsc):
+    def fake_decide(archive, dec_ra, dec_dec, year, pool, bsc):
         calls.append(dec_ra)
         return (TEST_ID, None, 0.4, "x") if abs(dec_ra - ra) < 0.01 else (None, None, None, "x")
     monkeypatch.setattr(rematch, "decide", fake_decide)
@@ -219,8 +219,19 @@ def test_decide_uses_the_gaia_mirror(db):
                     "(%s, %s, %s, 2016, 0, 0, 9, true), (%s, %s, %s, 2016, 0, 0, 14, true), (%s, %s, %s, 2016, 0, 0, 5, false)",
                     ((pixel << 35) + 1, lon, lat, (pixel << 35) + 2, lon, lat, (pixel << 35) + 3, lon, lat))
     try:
-        dr4_id, star_id, sep, _ = rematch.decide(db, "eso", lon, lat, 2025.4, [])
+        pool = rematch.patch_pool(db, int(rematch.patch_of(lon, lat)))
+        assert len(pool["ids"]) == 2  # not the one outside gaia_source
+        dr4_id, star_id, sep, _ = rematch.decide("eso", lon, lat, 2025.4, pool, [])
         assert (dr4_id, star_id) == ((pixel << 35) + 1, None) and sep < 0.1
-        assert rematch.decide(db, "eso", lon, lat, 2025.4, [(7, lon, lat, 0.0, 0.0, 2016.0)])[:2] == (None, 7)
+        assert rematch.decide("eso", lon, lat, 2025.4, pool, [(7, lon, lat, 0.0, 0.0, 2016.0)])[:2] == (None, 7)
     finally:
         db.rollback()
+
+
+def test_patch_pool_reaches_past_every_edge():
+    """A star CONE_ARCSEC from any position in a patch is in its cone."""
+    rng = np.random.default_rng(1)
+    for ra, dec in zip(rng.uniform(0, 360, 300), np.degrees(np.arcsin(rng.uniform(-1, 1, 300)))):
+        lon, lat = rematch._PATCH.healpix_to_lonlat(rematch.patch_of(ra, dec))
+        centre = (lon.to_value("deg"), lat.to_value("deg"))
+        assert rematch.separation(ra, dec, 2016.0, (*centre, 0, 0, 2016.0)) < rematch._PATCH_REACH_ARCSEC
