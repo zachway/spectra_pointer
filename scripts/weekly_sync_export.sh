@@ -81,5 +81,13 @@ fi
 python3 -m scripts.export_to_parquet --out-dir ~/public_html/spectra_data
 export_status=$?
 
-echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status dr4=$dr4_status export=$export_status) ==="
+# Needs the export, so it runs last: this week's offsets are used by the next
+# reconcile's positional fallback. A failure leaves last week's in place.
+offsets_status=skipped
+if [ "$export_status" -eq 0 ]; then
+    python3 -m scripts.update_pointing_offsets ~/public_html/spectra_data
+    offsets_status=$?
+fi
+
+echo "=== $(date): weekly sync+export finished (sync=$sync_status backfill=$backfill_status dr4=$dr4_status export=$export_status offsets=$offsets_status) ==="
 exit "$export_status"

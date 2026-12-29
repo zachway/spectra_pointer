@@ -118,15 +118,11 @@ NAME_MATCH_SANITY_RADIUS_ARCSEC = 600.0
 # second nearby candidate faster than new ones appear -- 60" is the actual
 # optimum, not just "wide enough."
 #
-# eso/FEROS: median offset (RA, Dec) = (-59.6", +23.5") across 48k
-# name-resolved matches (2003-2026), tightly clustered (90th-percentile
-# separation only 99" vs. a 75" median -- most of the mass sits in a narrow
-# band, unlike a random-mismatch tail). Ruled out proper motion and epoch
-# drift the same way as chiron (both correlations ~0). Simulated the same
-# way: clean recoveries peak at 100" (20,635, essentially flat 95-105")
-# before ambiguity takes over past ~120" -- matches the 99" p90 almost
-# exactly, so 100" captures the real offset population without yet
-# overreaching into denser fields.
+# eso/FEROS had a 100" radius here until 2026-12-28. Its offset drifts (12" in
+# 2012, 97" in 2026, when 43% of targets were outside 100"), and a lone tracked
+# star in that circle was often a neighbour. The positional fallback now
+# corrects FEROS positions by the week's measured offset instead -- see
+# sync/pointing_offsets.py.
 #
 # Evaluated and excluded: gemini/NIFS has an even tighter,
 # more persistent offset (median separation 180", 90th percentile only
@@ -137,11 +133,10 @@ NAME_MATCH_SANITY_RADIUS_ARCSEC = 600.0
 # in far more crowded fields: simulated clean recoveries peak at just 80"
 # (4,961) and are already declining by 100" -- by the radius needed to
 # actually reach the real ~180" offset, ambiguous matches (11,929) outnumber
-# clean ones (2,191) more than 5:1. Unlike chiron/FEROS, widening the radius
+# clean ones (2,191) more than 5:1. Unlike chiron, widening the radius
 # here would create far more false ambiguity than it resolves.
 INSTRUMENT_MATCH_RADIUS_OVERRIDES_ARCSEC: dict[tuple[str, str], float] = {
     ("noirlab", "CHIRON"): 60.0,
-    ("eso", "FEROS"): 100.0,
 }
 
 
