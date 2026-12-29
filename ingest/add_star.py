@@ -26,6 +26,7 @@ from astroquery.simbad import conf as simbad_conf
 
 from ingest import sesame, simbad_servers
 from ingest.gaia_counterpart import COUNTERPART_OTYPES, track_counterparts
+from sync import target_ids
 from sync.base import RawObservation, clean_float
 from sync.matcher import BSC5_REF_EPOCH, GAIA_DR3_REF_EPOCH
 
@@ -781,12 +782,41 @@ def resolve_stellar_gaia_ids_batch_via_sesame(names: list[str]) -> dict[str, int
     }
 
 
+def track_target_name_ids(conn: psycopg.Connection, records: list[RawObservation],
+                          offline: bool = False) -> tuple[AddStarsResult, dict[int, target_ids.TargetId], set[int]]:
+    """Track the stars whose Gaia ids are written in target names (see
+    sync.target_ids). Returns the add_stars_batch result, id(record) -> id for
+    every record with one, and the ids no Gaia release we hold has: old DR2
+    ids, for SIMBAD to translate."""
+    from ingest.dr4 import Dr3CounterpartLookup, register_dr4_sources
+    from sync.positional_fallback import gaia_release_for_fallback  # imports this module
+
+    found = target_ids.target_ids(records)
+    targets = set(found.values())
+    missing = targets - target_ids.tracked_stars(conn, targets).keys()
+    result = AddStarsResult(0, False)
+    if not missing:
+        return result, found, set()
+    # A name that says DR4 is only ever tried as a DR4 id.
+    result = add_stars_batch(conn, [t.source_id for t in missing if t.release != 4], offline=offline)
+    missing -= target_ids.tracked_stars(conn, missing).keys()
+    if missing and gaia_release_for_fallback(conn) == "dr4":
+        in_dr4 = [r[0] for r in conn.execute(
+            "SELECT source_id FROM gaia_dr4_source_mirror WHERE source_id = ANY(%s)",
+            (sorted({t.source_id for t in missing if t.release != 2}),)).fetchall()]
+        register_dr4_sources(conn, in_dr4, Dr3CounterpartLookup())
+        conn.commit()
+        missing -= target_ids.tracked_stars(conn, missing).keys()
+    return result, found, {t.source_id for t in missing if t.release in (None, 2)}
+
+
 def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[RawObservation], offline: bool = False) -> dict:
     """Track any new stars a batch of archive records reveals, before matching.
 
     Same discovery rule for every archive: a record with its own Gaia
     source_id is trusted outright (Gaia's own catalog is the "is this real"
-    check already); a record with only a raw_target_name gets that name
+    check already); a Gaia id written inside a raw_target_name is trusted if
+    it agrees with the record's position (sync.target_ids); any other name is
     batch-resolved via SIMBAD and kept only if SIMBAD calls it stellar (see
     resolve_stellar_gaia_ids_batch) with a Gaia DR3 id, or if it's a CV or
     nova with an unmistakable Gaia DR4 source at SIMBAD's position
@@ -824,9 +854,21 @@ def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[Ra
         if r.raw_target_name:
             known_aliases.setdefault(r.gaia_source_id, []).append(r.raw_target_name)
 
+    try:
+        by_id, named_ids, unknown_ids = track_target_name_ids(conn, records, offline=offline)
+    except Exception:
+        conn.rollback()
+        logger.warning("%s: tracking Gaia ids from target names failed, continuing without it", archive_code, exc_info=True)
+        by_id, named_ids, unknown_ids = AddStarsResult(0, False), {}, set()
+    offline = offline or by_id.gaia_degraded
+
     unnamed = [r for r in records if r.gaia_source_id is None]
-    names = [r.raw_target_name for r in unnamed if r.raw_target_name]
-    unique_names = len({n for n in names if n})
+    unique_names = len({r.raw_target_name for r in unnamed if r.raw_target_name})
+    by_id_names = {r.raw_target_name for r in unnamed
+                   if id(r) in named_ids and named_ids[id(r)].source_id not in unknown_ids}
+    # SIMBAD knows old DR2 ids, but not inside an observer's own label.
+    names = [r.raw_target_name for r in unnamed if r.raw_target_name and id(r) not in named_ids]
+    names += [f"Gaia DR2 {source_id}" for source_id in sorted(unknown_ids)]
     name_to_gaia: dict[str, int] = {}
     unlisted: dict[str, tuple[float, float]] = {}
     if names:
@@ -852,10 +894,10 @@ def discover_stars(conn: psycopg.Connection, archive_code: str, records: list[Ra
             conn.rollback()
             logger.warning("%s: Gaia counterpart search failed, continuing without it", archive_code, exc_info=True)
     return {
-        "stars_added": result.added,
+        "stars_added": by_id.added + result.added,
         "names_attempted": unique_names,
-        "names_resolved": len(name_to_gaia) + len(counterparts),
-        "gaia_degraded": result.gaia_degraded,
+        "names_resolved": len(by_id_names) + len(name_to_gaia) + len(counterparts),
+        "gaia_degraded": by_id.gaia_degraded or result.gaia_degraded,
     }
 
 
