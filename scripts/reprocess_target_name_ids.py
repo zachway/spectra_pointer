@@ -3,9 +3,13 @@
 
 New syncs do this themselves; this applies it to rows already in
 spectroscopy_holdings. Holdings come from an exported
-spectroscopy_holdings.parquet, so prod Postgres isn't scanned; a row changed
-since the export is left alone. Left alone too: rows matched by name, by the
-archive's own Gaia id or by hand, and rows with triage votes.
+spectroscopy_holdings.parquet, so prod Postgres isn't scanned; their current
+star and match method are then read by id. Left alone: rows matched by name,
+by the archive's own Gaia id or by hand, and rows with triage votes.
+
+Re-runnable, and worth re-running with the same parquet while
+scripts.shitty_positional_match is going: that job writes back rows it loaded
+up to a day earlier, which can undo some of these matches.
 
 Without --apply it only reports, including how many ids exist in DR3 and DR4.
 --apply adds missing stars from the local DR3 mirror (no Gaia archive
@@ -40,6 +44,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger(__name__)
 
 MIRROR_CHUNK = 1000
+HOLDING_CHUNK = 5000
 
 
 def load_candidates(parquet: str, voted: set[tuple[str, str]] = frozenset()) -> list[tuple]:
@@ -64,6 +69,18 @@ def load_candidates(parquet: str, voted: set[tuple[str, str]] = frozenset()) -> 
     sep = target_ids.separation_arcsec([t.source_id for _, t in parsed], ra, dec)
     ok = np.where(np.isnan(sep), [t.labelled for _, t in parsed], sep <= target_ids.POSITION_LIMIT_ARCSEC)
     return [(r[0], r[1], r[2], r[3], t) for (r, t), keep in zip(parsed, ok) if keep]
+
+
+def refresh(conn: psycopg.Connection, rows: list[tuple]) -> list[tuple]:
+    """rows with the star each holding has now, minus any no longer eligible."""
+    now = {}
+    ids = sorted(r[0] for r in rows)
+    for i in range(0, len(ids), HOLDING_CHUNK):
+        now.update(conn.execute(
+            "SELECT id, star_id FROM spectroscopy_holdings WHERE id = ANY(%s) "
+            "AND match_method NOT IN ('name_resolved', 'direct_gaia_column', 'manual')",
+            (ids[i : i + HOLDING_CHUNK],)).fetchall())
+    return [(r[0], now[r[0]], *r[2:]) for r in rows if r[0] in now]
 
 
 def _in_mirror(conn: psycopg.Connection, table: str, ids: set[int]) -> set[int]:
@@ -122,7 +139,7 @@ def main() -> None:
             conn.execute("SET default_transaction_read_only = on")
             conn.commit()
         voted = set(conn.execute("SELECT archive_code, archive_obs_id FROM skip_classifications").fetchall())
-        rows = load_candidates(args.parquet, voted)
+        rows = refresh(conn, load_candidates(args.parquet, voted))
         targets = {r[4] for r in rows}
         logger.info("%d holdings with a usable id, %d ids", len(rows), len({t.source_id for t in targets}))
         tracked, dr3, dr4, unknown = classify(conn, targets)

@@ -183,3 +183,12 @@ def test_reprocess_moves_and_attaches(conn, tmp_path, monkeypatch):
     assert (len(rows), dr3, dr4, unknown) == (2, set(), set(), set())
     reprocess.attach(conn, [(r[0], r[1], tracked[r[4]]) for r in rows])
     assert [_holding(conn, o)[0] for o in ("r1", "r2", "r3")] == [TEST_ID, TEST_ID, TEST_ID + 1]
+    assert reprocess.refresh(conn, rows) == []  # nothing left to do
+
+    # The positional fallback overwrites one of them from memory.
+    conn.execute("UPDATE spectroscopy_holdings SET star_id = %s, match_method = 'shitty_positional_match', "
+                 "match_status = 'needs_review' WHERE archive_code = 'eso' AND archive_obs_id = 'r2'", (wrong,))
+    again = reprocess.refresh(conn, rows)
+    assert [r[1] for r in again] == [wrong]
+    reprocess.attach(conn, [(r[0], r[1], tracked[r[4]]) for r in again])
+    assert _holding(conn, "r2") == (TEST_ID, "name_resolved", "matched")
