@@ -63,6 +63,10 @@ a given group gets a positional fallback or falls through to name-only;
 this is not a fixed per-instrument property -- checking only one `-1d`
 record would incorrectly suggest otherwise.
 
+That centroid is the detector's footprint, not the target. For FLOYDS it is
+~165" from the star (2026-12-28), so FLOYDS reads the target position from the
+frame's header instead (header_position), one small request per observation.
+
 Some very old/manually-triggered engineering frames carry a null
 `observation_id` (observed, 2017-era ENG-proposal NRES frames with no
 proposal_id and no target_name at all) -- grouping on that key blindly
@@ -92,7 +96,9 @@ below still bounds it defensively rather than trusting that forever.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 from datetime import date, datetime
 
@@ -174,6 +180,62 @@ def _centroid(area: dict | None) -> tuple[float, float] | None:
     return lon, lat
 
 
+def _sexagesimal(value, scale: float) -> float | None:
+    parts = str(value or "").strip().lstrip("+-").split(":")
+    try:
+        degrees = sum(float(p) / 60**i for i, p in enumerate(parts)) * scale if len(parts) == 3 else None
+    except ValueError:
+        return None
+    return -degrees if degrees is not None and str(value).strip().startswith("-") else degrees
+
+
+def header_position(frame_id: int) -> tuple[float, float] | None:
+    """Target position from a frame's FITS header: the catalogue coordinates
+    the observer asked for (CAT-RA/CAT-DEC, newer frames), else the
+    telescope's (RA/DEC). None if the header has neither."""
+    resp = requests.get(f"{BASE_URL}{frame_id}/headers/", timeout=(15, 60))
+    resp.raise_for_status()
+    header = resp.json().get("data", {})
+    for ra_key, dec_key in (("CAT-RA", "CAT-DEC"), ("RA", "DEC")):
+        ra, dec = _sexagesimal(header.get(ra_key), 15.0), _sexagesimal(header.get(dec_key), 1.0)
+        if ra is not None and dec is not None and 0 <= ra < 360 and -90 <= dec <= 90 and (ra, dec) != (0.0, 0.0):
+            return ra, dec
+    return None
+
+
+# LCO answers about 3,000 anonymous requests a day, then 429 until the quota
+# resets (measured 2026-12-30). A full FLOYDS re-walk needs ten times that, so
+# every position read from a header is kept here. An observation's target
+# doesn't change when a reduced frame replaces its raw one.
+HEADER_CACHE_ENV = "LCO_HEADER_CACHE"
+DEFAULT_HEADER_CACHE = "~/.cache/spectra_pointer/lco_header_positions.jsonl"
+
+
+class HeaderPositions:
+    """observation id -> header_position of one of its frames, remembered in a
+    file (one [observation id, ra, dec] per line)."""
+
+    def __init__(self, path: str | None = None):
+        self.path = os.path.expanduser(path or os.environ.get(HEADER_CACHE_ENV) or DEFAULT_HEADER_CACHE)
+        self.known: dict[str, tuple[float, float] | None] = {}
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                for line in f:
+                    if line.endswith("\n"):
+                        observation_id, ra, dec = json.loads(line)
+                        self.known[str(observation_id)] = None if ra is None else (ra, dec)
+
+    def get(self, observation_id, frame_id: int) -> tuple[float, float] | None:
+        key = str(observation_id)
+        if key not in self.known:
+            position = header_position(frame_id)
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(json.dumps([key, *(position or (None, None))]) + "\n")
+            self.known[key] = position
+        return self.known[key]
+
+
 def _get_frames(obstype: str, last_date: str, limit: int, offset: int = 0) -> list[dict]:
     resp = requests.get(
         BASE_URL,
@@ -250,7 +312,7 @@ def _fetch_one_page(obstype: str, last_date: str) -> list[dict]:
     return results
 
 
-def fetch(cursor: dict, obstype: str, instrument: str) -> tuple[list[RawObservation], dict]:
+def fetch(cursor: dict, obstype: str, instrument: str, position_from_header: bool = False) -> tuple[list[RawObservation], dict]:
     last_date = cursor.get("last_date", EPOCH)
     last_ids = set(cursor.get("last_ids", []))
 
@@ -281,10 +343,11 @@ def fetch(cursor: dict, obstype: str, instrument: str) -> tuple[list[RawObservat
     else:
         logger.warning("%s: hit MAX_INNER_PAGES (%d) still looking for real data", instrument, MAX_INNER_PAGES)
 
+    headers = HeaderPositions() if position_from_header else None
     records = []
     for blkuid, members in groups.items():
         best = min(members, key=_rank)
-        centroid = _centroid(best.get("area"))
+        centroid = headers.get(blkuid, best["id"]) if headers else _centroid(best.get("area"))
         ra, dec = centroid if centroid else (None, None)
         obs_date: date = datetime.strptime(best["observation_day"], "%Y-%m-%d").date()
         records.append(
