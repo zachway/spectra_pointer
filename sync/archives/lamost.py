@@ -1,7 +1,7 @@
-"""LAMOST DR11 LRS — SQL API, direct Gaia DR3 source_id column.
+"""LAMOST DR12 LRS — SQL API, direct Gaia DR3 source_id column.
 
-https://www.lamost.org/dr11/v2.0/sql (form) posts to
-https://www.lamost.org/dr11/v2.0/sql/q — a real, unauthenticated, PostgreSQL
+https://www.lamost.org/dr12/v2.0/sql (form) posts to
+https://www.lamost.org/dr12/v2.0/sql/q — a real, unauthenticated, PostgreSQL
 (pg_sphere) query API. No REST/TAP docs exist for it; found by reading the
 form's action attribute directly. `catalogue` table, gaia_source_id column,
 100% populated among CLASS='STAR' rows (11,570,626 / 11,570,626 — better than
@@ -10,7 +10,7 @@ the ~97.6% previously assumed for an older DR).
 Deep link found the same way — not documented, read out of the viewer page's
 own JS (lrs_spectrum.js sets the download button's href to
 ../spectrum/fits/{obsid}): observed at
-https://www.lamost.org/dr11/v2.0/spectrum/fits/{obsid}, no auth needed for
+https://www.lamost.org/dr12/v2.0/spectrum/fits/{obsid}, no auth needed for
 this public DR.
 
 Throughput is the real constraint here, not a row cap: ~500 rows/sec
@@ -23,6 +23,14 @@ reduction_status is hardcoded 'reduced' -- the spectrum/fits/{obsid} deep
 link serves LAMOST's pipeline-extracted, wavelength-calibrated 1D spectrum
 (the standard LRS public data product), never a raw CCD frame; LAMOST has
 no public raw-frame distribution path.
+
+Moving to a new release: change BASE_URL (and ARCHIVE_DATA_RELEASES in
+webapp/app.py) and let the cursor carry on. obsid grows with time, and going
+from DR11 to DR12 (2026-12-30) the obsids both cover were the same set, give
+or take ~0.02%. Older rows keep their DR11 links, which still work. A release
+is only usable once its /sql/q answers without a login: on that date DR13 v1.0
+and DR14 v0 redirected to /user/login. The Gaia id column turned from a number
+into text in DR12, so compare it with quotes.
 """
 
 import requests
@@ -30,7 +38,8 @@ from astropy.time import Time
 
 from sync.base import RawObservation
 
-SQL_URL = "https://www.lamost.org/dr11/v2.0/sql/q"
+BASE_URL = "https://www.lamost.org/dr12/v2.0"
+SQL_URL = f"{BASE_URL}/sql/q"
 
 QUERY = """
 select obsid, ra, dec, mjd, gaia_source_id
@@ -42,7 +51,7 @@ limit {page_size}
 
 PAGE_SIZE = 10000
 
-SPECTRUM_URL = "https://www.lamost.org/dr11/v2.0/spectrum/fits/{obsid}"
+SPECTRUM_URL = BASE_URL + "/spectrum/fits/{obsid}"
 
 
 def fetch(cursor: dict) -> tuple[list[RawObservation], dict]:
