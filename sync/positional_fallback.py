@@ -51,6 +51,11 @@ candidate-density/distance/magnitude-gap analysis:
    matches the way INSTRUMENT_MATCH_RADIUS_OVERRIDES_ARCSEC was (see
    sync.matcher) -- treat it as a starting guard, not a tuned constant.
 
+Positions are first corrected for the instrument's own measured pointing
+offset that week, where it has one (sync.pointing_offsets). The holding keeps
+the archive's recorded position; the separation stored is from the corrected
+one.
+
 Never produces match_status='matched' -- every result lands in needs_review,
 regardless of how strong the evidence looks, since the underlying signal
 (nearest/brightest plausible star) is an inference, not a confirmed
@@ -114,7 +119,7 @@ import os
 import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import astropy_healpix as ah
 import psycopg
@@ -124,7 +129,7 @@ from astroquery.gaia import Gaia
 
 from ingest.add_star import add_stars_batch
 from ingest.dr4 import Dr3CounterpartLookup, register_dr4_sources
-from sync import matcher
+from sync import matcher, pointing_offsets
 from sync.base import RawObservation, clean_float
 
 logger = logging.getLogger(__name__)
@@ -613,13 +618,18 @@ def _search_around(targets: SkyCoord, propagated: SkyCoord, ids: list, radius_ar
 
 
 def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[str, RawObservation]], pool: list[tuple],
-                  release: str = "dr3", dr4_lookup=None, propose: list | None = None) -> dict:
+                  release: str = "dr3", dr4_lookup=None, propose: list | None = None,
+                  recorded: dict[int, RawObservation] | None = None) -> dict:
     """The local (DB + matching) work for one already-fetched HEALPix cell --
     split out from the Gaia fetch (_gaia_healpix_pool) so the fetch
     (network-bound, minutes) and this (DB + vectorized matching, fast) can be
     pipelined across cells instead of the whole run waiting on one fetch at a
     time -- see GAIA_FETCH_CONCURRENCY and run_shitty_positional_match.
+
+    recorded: id(record) -> the record as the archive has it, for records
+    whose position was corrected; that is what gets written back.
     """
+    recorded = recorded or {}
     counts = {"shitty_matched": 0, "no_confident_candidate": 0}
     cell_records = [r for _, r in cell_entries]
     obs_jyears = [matcher._to_jyear(r.obs_date) for r in cell_records]
@@ -789,7 +799,7 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                         continue
 
                     if winner is None:
-                        pending_rows.append(matcher.upsert_holding_row(archive_code, r, None, "shitty_positional_match", "needs_review", None))
+                        pending_rows.append(matcher.upsert_holding_row(archive_code, recorded.get(id(r), r), None, "shitty_positional_match", "needs_review", None))
                         counts["no_confident_candidate"] += 1
                         # DEBUG, not INFO: this fires once per unmatched record
                         # (millions, mostly eso_raw calibration/engineering frames)
@@ -832,7 +842,8 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                             )
                             if star_id is None:
                                 pending_rows.append(matcher.upsert_holding_row(
-                                    archive_code, r, None, "shitty_positional_match", "needs_review", None))
+                                    archive_code, recorded.get(id(r), r), None, "shitty_positional_match",
+                                    "needs_review", None))
                                 counts["no_confident_candidate"] += 1
                                 continue
                         else:
@@ -841,7 +852,7 @@ def _process_cell(conn: psycopg.Connection, cell: int, cell_entries: list[tuple[
                                 lookup_cur.execute("SELECT star_id FROM stars WHERE gaia_source_id = %s", (winner.gaia_source_id,))
                                 star_id = lookup_cur.fetchone()[0]
 
-                    pending_rows.append(matcher.upsert_holding_row(archive_code, r, star_id, "shitty_positional_match", "needs_review", float(winner.separation_arcsec)))
+                    pending_rows.append(matcher.upsert_holding_row(archive_code, recorded.get(id(r), r), star_id, "shitty_positional_match", "needs_review", float(winner.separation_arcsec)))
                     counts["shitty_matched"] += 1
                     logger.info("%s: shitty_positional_match %s -> star_id %d (%s)", archive_code, r.archive_obs_id, star_id, reason)
 
@@ -874,11 +885,25 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
     """
     counts = {"shitty_matched": 0, "no_confident_candidate": 0}
 
+    offsets = pointing_offsets.load(conn)
     entries: list[tuple[str, RawObservation]] = []
+    recorded: dict[int, RawObservation] = {}
+    n_held = 0
     for archive_code, records in records_by_archive.items():
         for r in records:
-            if r.ra is not None and r.dec is not None and r.obs_date is not None and -90.0 <= r.dec <= 90.0:
-                entries.append((archive_code, r))
+            if r.ra is None or r.dec is None or r.obs_date is None or not -90.0 <= r.dec <= 90.0:
+                continue
+            corrected = offsets.corrected(archive_code, r.instrument, r.obs_date, r.ra, r.dec)
+            if corrected is not None:
+                original, r = r, replace(r, ra=corrected[0], dec=corrected[1])
+                recorded[id(r)] = original
+            elif offsets.on_hold(archive_code, r.instrument, r.obs_date):
+                n_held += 1  # left as it is, for a later run
+                continue
+            entries.append((archive_code, r))
+    if recorded or n_held:
+        logger.info("positional fallback: %d positions corrected for pointing offset, %d records held back "
+                    "(no usable offset yet)", len(recorded), n_held)
     if not entries:
         return counts
 
@@ -917,7 +942,7 @@ def run_shitty_positional_match(conn: psycopg.Connection, records_by_archive: di
                 submit_next()  # keep the pipeline full as soon as a slot frees up
 
                 cell_entries = [entries[i] for i in idxs]
-                cell_counts = _process_cell(conn, cell, cell_entries, pool, release, dr4_lookup, propose)
+                cell_counts = _process_cell(conn, cell, cell_entries, pool, release, dr4_lookup, propose, recorded)
                 for key, value in cell_counts.items():
                     counts[key] = counts.get(key, 0) + value
 

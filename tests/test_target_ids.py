@@ -26,7 +26,7 @@ def _clean_up(request):
     yield
     if conn is not None:
         conn.rollback()
-        conn.execute("DELETE FROM spectroscopy_holdings WHERE archive_code = 'eso'")
+        conn.execute("DELETE FROM spectroscopy_holdings WHERE archive_code IN ('eso', 'noirlab')")
         conn.execute("DELETE FROM stars WHERE gaia_source_id BETWEEN %s AND %s", (TEST_ID, TEST_ID + 10))
         conn.execute("DROP TABLE IF EXISTS reprocess_names_backup, reprocess_names_alias_backup")
         conn.commit()
@@ -76,10 +76,10 @@ def _record(obs_id, name, ra, dec, instrument="FEROS"):
                           obs_date=date(2025, 5, 22), ra=ra, dec=dec, raw_target_name=name)
 
 
-def _holding(conn, obs_id):
+def _holding(conn, obs_id, archive="eso"):
     return conn.execute(
         "SELECT s.gaia_source_id, h.match_method, h.match_status FROM spectroscopy_holdings h "
-        "LEFT JOIN stars s USING (star_id) WHERE archive_code = 'eso' AND archive_obs_id = %s", (obs_id,)).fetchone()
+        "LEFT JOIN stars s USING (star_id) WHERE archive_code = %s AND archive_obs_id = %s", (archive, obs_id)).fetchone()
 
 
 def _add_eso(conn):
@@ -100,15 +100,17 @@ def test_id_beats_the_neighbour_nearest_the_recorded_position(conn):
 
 
 def test_untracked_id_is_not_given_to_a_neighbour(conn):
-    _add_eso(conn)
+    """noirlab/CHIRON is matched within 60", but not if the name says the
+    target is a star we don't have."""
+    conn.execute("INSERT INTO archives (archive_code, display_name) VALUES ('noirlab', 'NOIRLab') ON CONFLICT DO NOTHING")
     ra, dec = _pixel_centre(TEST_ID)
     with conn.cursor() as cur:
-        _insert_star(cur, TEST_ID + 1, ra, dec + 60 / 3600)
+        _insert_star(cur, TEST_ID + 1, ra, dec + 40 / 3600)
     conn.commit()
-    matcher.match_records(conn, "eso", [_record("t2", f"feh_TARG{TEST_ID}", ra, dec),
-                                        _record("t3", "some other name", ra, dec)])
-    assert _holding(conn, "t2") == (None, "positional_easy_match", "skipped")
-    assert _holding(conn, "t3")[0] == TEST_ID + 1  # unchanged without an id
+    matcher.match_records(conn, "noirlab", [_record("t2", f"feh_TARG{TEST_ID}", ra, dec, "CHIRON"),
+                                            _record("t3", "some other name", ra, dec, "CHIRON")])
+    assert _holding(conn, "t2", "noirlab") == (None, "positional_easy_match", "skipped")
+    assert _holding(conn, "t3", "noirlab")[0] == TEST_ID + 1  # unchanged without an id
 
 
 def _fake_gaia(monkeypatch, known):
