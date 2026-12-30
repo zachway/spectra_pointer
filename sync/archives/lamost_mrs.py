@@ -1,4 +1,4 @@
-"""LAMOST DR11 MRS (Medium Resolution Spectrograph) — same SQL API as lamost.py
+"""LAMOST DR12 MRS (Medium Resolution Spectrograph) — same SQL API as lamost.py
 (LRS), different table and deep link.
 
 `med_combined` is the per-target combined-spectrum table (one row per
@@ -6,7 +6,7 @@ obsid+mobsid), reached the same way lamost.py's endpoint was found: not
 documented on the SQL page's own table list (only med_catalogue/med_stellar/
 med_mec/med_plan/med_inputcatalog are listed there), but it's the table
 backing the "Medium Resolution Catalogue Query" web form
-(/dr11/v2.0/medcas/search — field names in that form's HTML are literally
+(/dr12/v2.0/medcas/search — field names in that form's HTML are literally
 `med_combined.<column>`) and observed queryable through the same
 unauthenticated SQL API as everything else here.
 
@@ -43,9 +43,8 @@ public-product tier as LRS's lamost.py), never a raw CCD frame.
 import requests
 from astropy.time import Time
 
+from sync.archives.lamost import BASE_URL, SQL_URL
 from sync.base import RawObservation
-
-SQL_URL = "https://www.lamost.org/dr11/v2.0/sql/q"
 
 QUERY = """
 select distinct obsid, ra, dec, mjd, gaia_source_id
@@ -57,7 +56,7 @@ limit {page_size}
 
 PAGE_SIZE = 10000
 
-SPECTRUM_URL = "https://www.lamost.org/dr11/v2.0/medspectrum/fits/{obsid}"
+SPECTRUM_URL = BASE_URL + "/medspectrum/fits/{obsid}"
 
 
 def fetch(cursor: dict) -> tuple[list[RawObservation], dict]:
