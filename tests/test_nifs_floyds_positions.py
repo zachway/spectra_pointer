@@ -75,7 +75,18 @@ def test_nifs_batches():
     assert [[r[1] for r in b] for b in backfill.nifs_batches(rows)] == [["1", "7"], ["8"], ["20"]]
 
 
+def test_header_positions_are_asked_for_once(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr(_lco_common, "header_position", lambda frame: asked.append(frame) or ((1.5, -2.0) if frame == 7 else None))
+    path = str(tmp_path / "new" / "cache.jsonl")
+    headers = _lco_common.HeaderPositions(path)
+    assert (headers.get(100, 7), headers.get(101, 8), headers.get("100", 9)) == ((1.5, -2.0), None, (1.5, -2.0))
+    again = _lco_common.HeaderPositions(path)
+    assert (again.get(100, 7), again.get(101, 8), asked) == ((1.5, -2.0), None, [7, 8])
+
+
 def test_fetch_resumes_and_survives_a_bad_frame(tmp_path, monkeypatch):
+    monkeypatch.setenv(_lco_common.HEADER_CACHE_ENV, str(tmp_path / "cache.jsonl"))
     rows = [("lco_floyds", str(i), f"https://archive-api.lco.global/frames/{i}/", date(2020, 1, 1)) for i in range(3)]
     asked = []
 

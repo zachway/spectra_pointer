@@ -4,6 +4,8 @@ LCO FLOYDS spectra (~180" and ~165" off) with the ones new syncs now read
 
   fetch   read-only on the database. Asks the two archives for the positions
           and appends them to POSITIONS (JSON lines); rerun to resume.
+          FLOYDS goes one header at a time, --interval seconds apart, spectra
+          without a name match first: LCO allows ~3,000 requests a day.
   apply   writes them to raw_ra/raw_dec. Spectra matched only by position were
           matched at the wrong place, so they also lose that match and go back
           to 'skipped' for the positional fallback:
@@ -12,7 +14,7 @@ LCO FLOYDS spectra (~180" and ~165" off) with the ones new syncs now read
           position_backfill_backup; --undo restores them.
 
 Usage:
-    python3 -m scripts.backfill_nifs_floyds_positions fetch POSITIONS
+    python3 -m scripts.backfill_nifs_floyds_positions fetch POSITIONS [--interval 40]
     python3 -m scripts.backfill_nifs_floyds_positions apply POSITIONS [--undo]
 """
 
@@ -24,7 +26,6 @@ import logging
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import psycopg
@@ -36,7 +37,6 @@ from sync.retry import is_transient
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-WORKERS = 3  # small public services
 NIFS_NIGHTS = 7
 UPDATE_CHUNK = 5000
 PAUSE_S = 3  # morgan has 2 cores, shared with the syncs and exports
@@ -44,6 +44,7 @@ PAUSE_S = 3  # morgan has 2 cores, shared with the syncs and exports
 HOLDINGS_SQL = """
 SELECT archive_code, archive_obs_id, archive_url, obs_date FROM spectroscopy_holdings
 WHERE archive_code = 'lco_floyds' OR (archive_code = 'gemini' AND instrument = 'NIFS')
+ORDER BY match_method = 'name_resolved', obs_date DESC
 """
 
 BACKUP_SQL = """
@@ -86,10 +87,10 @@ def fetch_nifs(batch: list[tuple]) -> list[tuple]:
     return [(r[0], r[1], *found.get(r[1].rsplit("/", 1)[-1], (None, None))) for r in batch]
 
 
-def fetch_floyds(row: tuple) -> list[tuple]:
+def fetch_floyds(row: tuple, headers: _lco_common.HeaderPositions) -> list[tuple]:
     frame_id = int(re.search(r"/frames/(\d+)/", row[2]).group(1))
     try:
-        position = with_retries(_lco_common.header_position, frame_id)
+        position = with_retries(headers.get, row[1], frame_id)
     except Exception as exc:
         # One frame LCO can't serve shouldn't stop 30,000 others; it isn't
         # recorded, so a rerun tries it again.
@@ -98,18 +99,26 @@ def fetch_floyds(row: tuple) -> list[tuple]:
     return [(row[0], row[1], *(position or (None, None)))]
 
 
-def run_fetch(rows: list[tuple], path: str) -> None:
+def run_fetch(rows: list[tuple], path: str, interval_s: float = 0) -> None:
     done = {(r[0], r[1]) for r in load(path)} if os.path.exists(path) else set()
     todo = [r for r in rows if (r[0], r[1]) not in done]
     logger.info("%d holdings, %d fetched earlier", len(rows), len(rows) - len(todo))
-    jobs = [(fetch_nifs, b) for b in nifs_batches([r for r in todo if r[0] == "gemini" and r[3] is not None])]
-    jobs += [(fetch_floyds, r) for r in todo if r[0] == "lco_floyds"]
-    with open(path, "a") as f, ThreadPoolExecutor(WORKERS) as pool:
-        for i, positions in enumerate(pool.map(lambda job: job[0](job[1]), jobs), 1):
+    headers = _lco_common.HeaderPositions()
+    with open(path, "a") as f:
+        def save(positions):
             f.writelines(json.dumps(p) + "\n" for p in positions)
+            f.flush()
+
+        for batch in nifs_batches([r for r in todo if r[0] == "gemini" and r[3] is not None]):
+            save(fetch_nifs(batch))
+        floyds = [r for r in todo if r[0] == "lco_floyds"]
+        for i, row in enumerate(floyds, 1):
+            cached = row[1] in headers.known
+            save(fetch_floyds(row, headers))
             if i % 500 == 0:
-                f.flush()
-                logger.info("%d of %d requests", i, len(jobs))
+                logger.info("FLOYDS: %d of %d", i, len(floyds))
+            if not cached:
+                time.sleep(interval_s)
 
 
 def load(path: str) -> list[tuple]:
@@ -179,13 +188,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("step", choices=["fetch", "apply"])
     parser.add_argument("positions")
+    parser.add_argument("--interval", type=float, default=40, help="fetch: seconds between FLOYDS requests")
     parser.add_argument("--undo", action="store_true", help="apply: restore the saved values instead")
     args = parser.parse_args()
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
         if args.step == "fetch":
             rows = conn.execute(HOLDINGS_SQL).fetchall()
             conn.rollback()  # no transaction held open during the downloads
-            run_fetch(rows, args.positions)
+            run_fetch(rows, args.positions, args.interval)
             found = load(args.positions)
             logger.info("done: %d positions, %d holdings the archive has none for; database not changed",
                         sum(p[2] is not None for p in found), sum(p[2] is None for p in found))

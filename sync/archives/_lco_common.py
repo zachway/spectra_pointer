@@ -96,7 +96,9 @@ below still bounds it defensively rather than trusting that forever.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 from datetime import date, datetime
 
@@ -199,6 +201,39 @@ def header_position(frame_id: int) -> tuple[float, float] | None:
         if ra is not None and dec is not None and 0 <= ra < 360 and -90 <= dec <= 90 and (ra, dec) != (0.0, 0.0):
             return ra, dec
     return None
+
+
+# LCO answers about 3,000 anonymous requests a day, then 429 until the quota
+# resets (measured 2026-12-30). A full FLOYDS re-walk needs ten times that, so
+# every position read from a header is kept here. An observation's target
+# doesn't change when a reduced frame replaces its raw one.
+HEADER_CACHE_ENV = "LCO_HEADER_CACHE"
+DEFAULT_HEADER_CACHE = "~/.cache/spectra_pointer/lco_header_positions.jsonl"
+
+
+class HeaderPositions:
+    """observation id -> header_position of one of its frames, remembered in a
+    file (one [observation id, ra, dec] per line)."""
+
+    def __init__(self, path: str | None = None):
+        self.path = os.path.expanduser(path or os.environ.get(HEADER_CACHE_ENV) or DEFAULT_HEADER_CACHE)
+        self.known: dict[str, tuple[float, float] | None] = {}
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                for line in f:
+                    if line.endswith("\n"):
+                        observation_id, ra, dec = json.loads(line)
+                        self.known[str(observation_id)] = None if ra is None else (ra, dec)
+
+    def get(self, observation_id, frame_id: int) -> tuple[float, float] | None:
+        key = str(observation_id)
+        if key not in self.known:
+            position = header_position(frame_id)
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "a") as f:
+                f.write(json.dumps([key, *(position or (None, None))]) + "\n")
+            self.known[key] = position
+        return self.known[key]
 
 
 def _get_frames(obstype: str, last_date: str, limit: int, offset: int = 0) -> list[dict]:
@@ -308,10 +343,11 @@ def fetch(cursor: dict, obstype: str, instrument: str, position_from_header: boo
     else:
         logger.warning("%s: hit MAX_INNER_PAGES (%d) still looking for real data", instrument, MAX_INNER_PAGES)
 
+    headers = HeaderPositions() if position_from_header else None
     records = []
     for blkuid, members in groups.items():
         best = min(members, key=_rank)
-        centroid = header_position(best["id"]) if position_from_header else _centroid(best.get("area"))
+        centroid = headers.get(blkuid, best["id"]) if headers else _centroid(best.get("area"))
         ra, dec = centroid if centroid else (None, None)
         obs_date: date = datetime.strptime(best["observation_day"], "%Y-%m-%d").date()
         records.append(
