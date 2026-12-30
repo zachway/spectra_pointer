@@ -65,6 +65,7 @@ recent matches with the better one:
 ## Not handled here
 
 - **Gemini NIFS, LCO FLOYDS:** the position we read isn't the telescope's.
-  They need better coordinates from the archive, not a model.
+  They need better coordinates from the archive, not a model
+  (`scripts/backfill_nifs_floyds_positions.py`), and are excluded from it.
 - **Instruments whose offsets are mostly scatter** (EMMI, most of HARPS) fail
   the rule and are searched where the archive says.

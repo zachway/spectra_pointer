@@ -140,8 +140,11 @@ def test_compute_learns_from_name_matches_only(tmp_path):
         method = "name_resolved" if i < 10 else "shitty_positional_match"
         offset = OFFSET if i < 10 else (0.0, 0.0)
         holdings.append((i, i, "eso" if i % 2 else "eso_raw", str(i), "FEROS", DAY, method, "matched", None, *_recorded(true_ra, dec, offset)))
+    holdings += [(100 + h[0], h[1], "gemini", h[3], "NIFS", *h[5:]) for h in holdings[:10]]
     _export(tmp_path, holdings, stars)
-    rows = {r[1]: r for r in update.compute(str(tmp_path)) if r[0] == "eso/FEROS"}
+    computed = update.compute(str(tmp_path))
+    assert {r[0] for r in computed} == {"eso/FEROS"}  # NIFS is excluded
+    rows = {r[1]: r for r in computed}
     assert rows[WEEK][2:4] == pytest.approx(OFFSET, abs=0.05)
     assert rows[WEEK][4] < 0.1 and rows[WEEK][5] == 10
     update.report([], list(rows.values()))
@@ -201,6 +204,7 @@ def test_rematch_decides_and_applies(db, tmp_path, monkeypatch):
     assert after["wrong"] == after["none"] == (TEST_ID, "shitty_positional_match", "needs_review")
     assert after["stray"] == (None, "shitty_positional_match", "needs_review")
     assert {k: after[k] for k in ("tight", "voted", "named")} == {k: before[k] for k in ("tight", "voted", "named")}
+    assert rematch.plan(db, decisions, rematch.tracked_by_dr4(db, decisions))[0] == []  # nothing left to write
     assert rematch.undo(db) == 3
     assert _state(db) == before
 

@@ -17,6 +17,9 @@ Two steps, so the slow one can be stopped, resumed and reviewed:
             a winner      attached, 'needs_review' like any fallback match
             no winner     detached if its star is over 60" from the corrected
                           position; otherwise kept, as 'needs_review'
+          Safe to repeat, and worth repeating while
+          scripts.shitty_positional_match runs: it writes back rows it loaded
+          up to a day earlier.
 
 Usage:
     python3 -m scripts.rematch_pointing_offsets decide DECISIONS --export DIR
@@ -227,8 +230,9 @@ def plan(conn: psycopg.Connection, decisions: list[dict], star_of_dr4: dict[int,
             counts[what] += 1
             by_instrument[po.instrument_key(d["key"][0], d["instrument"])][what] += 1
             sep = d["sep"] if won else theta if target is not None else None
-            if not won and target == old and (method, status) == ("shitty_positional_match", "needs_review"):
-                continue  # nothing to write
+            if target == old and (method, status) == ("shitty_positional_match", "needs_review") and (
+                    not won or (theta is not None and abs(theta - sep) < 0.02)):
+                continue  # already so: a re-apply only writes what changed
             changes.append((hid, old, target, sep))
     return changes, counts, by_instrument
 

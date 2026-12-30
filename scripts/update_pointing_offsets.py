@@ -27,6 +27,11 @@ from sync import pointing_offsets as po
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
+# Never modelled: their recorded positions were wrong at the source and are
+# being replaced (scripts.backfill_nifs_floyds_positions). FLOYDS takes days,
+# and an offset measured on the old positions must not be applied to new ones.
+EXCLUDED = ("gemini/NIFS", "lco_floyds/FLOYDS")
+
 # One row per star, week and instrument is plenty: estimate() takes one value
 # per star anyway. Proper motion is applied to the observation date.
 CALIBRATORS_SQL = """
@@ -43,6 +48,7 @@ WITH h AS (
                * cos(radians(dec)) * 3600 AS dra,
            (raw_dec - (dec + coalesce(pmdec, 0) * (epoch - ref_epoch) / 3.6e6)) * 3600 AS ddec
     FROM h JOIN read_parquet(?) s USING (star_id)
+    WHERE k NOT IN (SELECT unnest(?::TEXT[]))
 )
 SELECT k, week, star_id, median(dra) AS dra, median(ddec) AS ddec FROM o GROUP BY ALL ORDER BY k, week
 """
@@ -53,7 +59,7 @@ def compute(export_dir: str) -> list[tuple]:
     con.execute("SET threads = 1")
     con.execute("SET memory_limit = '3GB'")
     d = con.execute(CALIBRATORS_SQL, [os.path.join(export_dir, "spectroscopy_holdings.parquet"),
-                                      os.path.join(export_dir, "stars.parquet")]).fetchnumpy()
+                                      os.path.join(export_dir, "stars.parquet"), list(EXCLUDED)]).fetchnumpy()
     keys = np.asarray(d["k"]).astype(str)
     if not len(keys):
         return []
